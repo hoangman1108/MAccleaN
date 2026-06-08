@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# macclean — a safe, dev-focused macOS cleanup CLI
+# MAccleaN — a safe, dev-focused macOS cleanup CLI
 # -------------------------------------------------
 # Reclaims space from REGENERABLE caches & build artifacts only.
 # It never touches your source code, documents, AVDs, or keychains.
@@ -146,11 +146,16 @@ have()   { command -v "$1" >/dev/null 2>&1; }
 _JSON_FIRST=true
 
 emit_json() {
-  local id="$1" label="$2" kb="$3" human="$4" deletable="$5" desc="$6"
+  local id="$1" label="$2" kb="$3" human="$4" deletable="$5" desc="$6" warning="${7:-}"
   [ "$_JSON_FIRST" = "true" ] || printf ','
   _JSON_FIRST=false
-  printf '\n  {"id":"%s","label":"%s","size_kb":%d,"size_human":"%s","deletable":%s,"description":"%s"}' \
-    "$id" "$label" "$kb" "$human" "$deletable" "$desc"
+  if [ -n "$warning" ]; then
+    printf '\n  {"id":"%s","label":"%s","size_kb":%d,"size_human":"%s","deletable":%s,"description":"%s","warning":"%s"}' \
+      "$id" "$label" "$kb" "$human" "$deletable" "$desc" "$warning"
+  else
+    printf '\n  {"id":"%s","label":"%s","size_kb":%d,"size_human":"%s","deletable":%s,"description":"%s"}' \
+      "$id" "$label" "$kb" "$human" "$deletable" "$desc"
+  fi
 }
 
 emit_json_filelist() {
@@ -223,13 +228,6 @@ scan_to_json() {
     h=$(human_from_kb "$ds_kb")
     emit_json "xcode-devicesupport" "Xcode DeviceSupport" "$ds_kb" "$h" \
       "true" "OS symbols — re-downloaded on device connect"
-  fi
-
-  p="$HOME/Library/Developer/Xcode/Archives"
-  if [ -e "$p" ]; then
-    kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
-    emit_json "xcode-archives" "Xcode Archives" "$kb" "$h" \
-      "false" "Release builds + dSYMs — manage in Xcode Organizer"
   fi
 
   p="$HOME/Library/Developer/CoreSimulator/Caches"
@@ -326,6 +324,30 @@ scan_to_json() {
       "${od_json%,}"
   fi
 
+  # Deep clean: user-caches
+  p="$HOME/Library/Caches"
+  if [ -e "$p" ]; then
+    kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
+    emit_json "user-caches" "User Caches" "$kb" "$h" \
+      "true" "~/Library/Caches — apps regenerate on next launch" "aggressive"
+  fi
+
+  # Deep clean: trash
+  p="$HOME/.Trash"
+  if [ -e "$p" ]; then
+    kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
+    emit_json "trash" "Trash" "$kb" "$h" \
+      "true" "~/.Trash — permanently deletes everything in Trash" "aggressive"
+  fi
+
+  # Deep clean: xcode-archives (move to Trash for safety)
+  p="$HOME/Library/Developer/Xcode/Archives"
+  if [ -e "$p" ]; then
+    kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
+    emit_json "xcode-archives" "Xcode Archives" "$kb" "$h" \
+      "true" "Release builds + dSYMs — moved to Trash (not permanent)" "irreversible"
+  fi
+
   printf '\n]\n'
 }
 
@@ -361,11 +383,18 @@ cat_xcode-devicesupport() {
 }
 
 cat_xcode-archives() {
-  header "Xcode Archives ${YEL}(release builds + dSYMs — NOT regenerable)${RST}"
+  header "Xcode Archives ${RED}(release builds + dSYMs — NOT regenerable)${RST}"
   local p="$HOME/Library/Developer/Xcode/Archives"
   report_path "Archives" "$p"
-  note "Reported for awareness only. This tool will NOT delete archives —"
-  note "remove old ones manually in Xcode > Window > Organizer if you're sure."
+  if $APPLY; then
+    note "${RED}WARNING: Archives cannot be rebuilt. They will be moved to Trash (not permanently deleted).${RST}"
+    if confirm; then
+      trash_file "$p" && ok "moved Archives to Trash — recover from Finder if needed"
+    fi
+  else
+    note "Xcode Archives are NOT regenerable — only delete if you no longer need these builds."
+    note "Use Xcode > Window > Organizer to manage individual archives."
+  fi
 }
 
 cat_simulators() {
@@ -497,11 +526,12 @@ cat_old-downloads() {
 }
 
 cat_user-caches() {
-  $AGGRESSIVE || return 0
-  header "${YEL}~/Library/Caches (general app caches — aggressive)${RST}"
+  # Runs in aggressive mode OR when explicitly targeted via --only
+  [ -z "$ONLY" ] && { $AGGRESSIVE || return 0; }
+  header "${YEL}~/Library/Caches (general app caches)${RST}"
   local p="$HOME/Library/Caches"
   report_path "User caches" "$p"
-  note "Apps regenerate these, but quit your apps first to avoid odd states."
+  note "Apps regenerate these — quit your apps first to avoid odd states."
   if confirm; then
     find "$p" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null
     ok "cleared user caches"
@@ -509,8 +539,8 @@ cat_user-caches() {
 }
 
 cat_trash() {
-  $AGGRESSIVE || return 0
-  header "${YEL}Trash (~/.Trash — permanent)${RST}"
+  [ -z "$ONLY" ] && { $AGGRESSIVE || return 0; }
+  header "${YEL}Trash (~/.Trash — permanent delete)${RST}"
   local p="$HOME/.Trash"
   report_path "Trash" "$p"
   if confirm; then
@@ -522,7 +552,7 @@ cat_trash() {
 # ===================================================================
 # Main
 # ===================================================================
-printf "${BOLD}macclean${RST} — dev macOS cleanup\n"
+printf "${BOLD}MAccleaN${RST} — dev macOS cleanup\n"
 if $APPLY; then
   printf "Mode: ${RED}${BOLD}APPLY${RST}  (deletions enabled%s)\n" \
     "$($ASSUME_YES && echo ", no prompts")"

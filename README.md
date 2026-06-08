@@ -1,4 +1,4 @@
-# macclean
+# MAccleaN
 
 A safe, dev-focused macOS disk cleanup tool — with a web dashboard UI and a `.app` you can pin to the Dock.
 
@@ -20,7 +20,7 @@ Reclaims space from **regenerable caches and build artifacts only**. It never to
 
 ---
 
-![macclean dashboard](preview.png)
+![MAccleaN dashboard](preview.png)
 
 ---
 
@@ -115,7 +115,7 @@ Then open from Finder, Spotlight, or pin to Dock. Double-clicking while already 
 Running without flags prints sizes and a total — nothing is deleted:
 
 ```
-macclean — dev macOS cleanup
+MAccleaN — dev macOS cleanup
 Mode: DRY-RUN  (report only — nothing will be deleted)
 
 ▸ Xcode DerivedData (build intermediates — fully regenerable)
@@ -153,11 +153,11 @@ No `pip install` required.
 
 ## Safety model
 
-macclean is designed to be safe by default:
+MAccleaN is designed to be safe by default:
 
 1. **Dry-run by default.** Without `--apply`, nothing is ever deleted.
 2. **`safe_rm` guard.** Refuses to delete blank, `/`, or `$HOME` paths.
-3. **Archives never deleted.** Xcode Archives are reported for awareness but macclean will not touch them.
+3. **Archives never deleted.** Xcode Archives are reported for awareness but MAccleaN will not touch them.
 4. **Trash instead of delete.** Large-files and old-downloads categories move files to `~/.Trash` so they can be recovered.
 5. **Aggressive mode is opt-in.** `~/Library/Caches` and `~/.Trash` are only included with `--aggressive`.
 
@@ -175,7 +175,7 @@ build_app.sh         # Builds macclean.app
 
 ## Contributing
 
-macclean is free and always will be. If it saved you disk space, consider making it better for everyone.
+MAccleaN is free and always will be. If it saved you disk space, consider making it better for everyone.
 
 Pull requests are welcome — the goal is a tool that's genuinely useful without needing a subscription or an app store. Some ideas if you want to contribute:
 
@@ -208,3 +208,17 @@ Open a pull request with a short description of what you changed and why. No CLA
 ## License
 
 MIT
+
+---
+
+## Buy me a coffee
+
+If MAccleaN saved you some disk space, consider sending a token — any EVM-compatible chain works.
+
+**ERC-20 address:**
+
+```
+0x34aB30c0433B57Dfa7c7E687d6e276FE7C77AeD0
+```
+
+Accepts ETH, USDC, USDT, or any ERC-20 token on Ethereum, Base, Arbitrum, Polygon, etc.

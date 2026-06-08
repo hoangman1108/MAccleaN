@@ -19,6 +19,7 @@ mkdir -p "$MACOS" "$RESOURCES"
 # ---------- copy scripts ----------
 cp "$SCRIPT_DIR/macclean.sh" "$RESOURCES/"
 cp "$SCRIPT_DIR/macclean_server.py" "$RESOURCES/"
+cp "$SCRIPT_DIR/logo.svg" "$RESOURCES/"
 chmod +x "$RESOURCES/macclean.sh"
 
 # ---------- launcher ----------
@@ -40,7 +41,7 @@ fi
 
 PYTHON="${PYTHON3_PATH}"
 if [ ! -x "\$PYTHON" ]; then
-  osascript -e 'display alert "macclean" message "Python 3 not found at ${PYTHON3_PATH}.\nRe-run ./build_app.sh from Terminal." as critical'
+  osascript -e 'display alert "MAccleaN" message "Python 3 not found at ${PYTHON3_PATH}.\nRe-run ./build_app.sh from Terminal." as critical'
   exit 1
 fi
 
@@ -57,8 +58,8 @@ cat > "$CONTENTS/Info.plist" << 'PLIST'
 <dict>
   <key>CFBundleExecutable</key>    <string>macclean</string>
   <key>CFBundleIdentifier</key>    <string>vn.moonbase.macclean</string>
-  <key>CFBundleName</key>          <string>macclean</string>
-  <key>CFBundleDisplayName</key>   <string>macclean</string>
+  <key>CFBundleName</key>          <string>MAccleaN</string>
+  <key>CFBundleDisplayName</key>   <string>MAccleaN</string>
   <key>CFBundleVersion</key>       <string>2.0</string>
   <key>CFBundleShortVersionString</key> <string>2.0</string>
   <key>CFBundlePackageType</key>   <string>APPL</string>

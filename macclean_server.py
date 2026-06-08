@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-macclean web server — serves the macclean dashboard UI.
+MAccleaN web server — serves the MAccleaN dashboard UI.
 Usage: python3 macclean_server.py [path/to/macclean.sh] [--port PORT]
        ./macclean.sh --serve
 """
@@ -24,11 +24,12 @@ HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>macclean</title>
+<title>MAccleaN</title>
+<link rel="icon" type="image/svg+xml" href="/logo.svg">
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 :root{
-  --bg:#0d1117;--bg2:#161b22;--bg3:#21262d;--border:#30363d;
+  --bg:#0d1117;--bg2:#2C333D;--bg3:#21262d;--border:#30363d;
   --text:#c9d1d9;--dim:#8b949e;--dimmer:#6e7681;
   --green:#3fb950;--green-dk:#238636;--blue:#58a6ff;
   --red:#f85149;--orange:#f0883e;
@@ -41,6 +42,7 @@ body{background:var(--bg);color:var(--text);font-family:var(--mono);font-size:13
   padding:12px 24px;display:flex;align-items:center;justify-content:space-between;
   position:sticky;top:0;z-index:100;gap:12px;flex-wrap:wrap}
 .logo{display:flex;align-items:center;gap:10px}
+.logo img{height:28px;width:auto;display:block}
 .logo h1{font-size:15px;font-weight:bold;color:#fff}
 .badge{background:var(--green-dk);color:#fff;font-size:10px;padding:2px 8px;border-radius:10px}
 .disk-info{color:var(--dim);font-size:11px}
@@ -113,6 +115,18 @@ body{background:var(--bg);color:var(--text);font-family:var(--mono);font-size:13
 .err{background:#2a0a0a;border:1px solid #da363344;border-radius:6px;
   padding:12px 16px;color:var(--red);font-size:12px}
 
+/* deep clean section */
+.deep-label{color:#d29922}
+.deep-note{font-size:11px;color:var(--dimmer);margin-bottom:12px;margin-top:-6px}
+.card-warn-aggressive{border-color:#4a3800}
+.card-warn-aggressive:hover:not(.ro){border-color:#d2992266}
+.card-warn-aggressive.sel{border-color:#d29922;background:#1f1500}
+.card-warn-irreversible{border-color:#4a0000}
+.card-warn-irreversible:hover:not(.ro){border-color:#da363366}
+.card-warn-irreversible.sel{border-color:#da3633;background:#1f0000}
+.cb-aggr{background:#4a380044;color:#d29922;border:1px solid #d2992266}
+.cb-irrev{background:#4a000044;color:#f85149;border:1px solid #da363366}
+
 /* file list */
 .file-list{margin-top:8px;border-top:1px solid var(--border);padding-top:8px;
   max-height:160px;overflow-y:auto}
@@ -130,9 +144,30 @@ body{background:var(--bg);color:var(--text);font-family:var(--mono);font-size:13
 /* cleaning state */
 .cleaning .card{pointer-events:none;opacity:.5}
 
+/* footer */
+.footer{border-top:1px solid var(--border);padding:20px 24px;margin-top:8px;
+  display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:16px}
+.coffee{display:flex;align-items:center;gap:14px}
+.coffee-text{font-size:11px;color:var(--dim)}
+.coffee-text strong{color:var(--text);display:block;margin-bottom:2px;font-size:12px}
+.addr-row{display:flex;align-items:center;gap:6px;margin-top:6px}
+.addr{background:var(--bg3);border:1px solid var(--border);border-radius:4px;
+  padding:4px 10px;font-size:10px;color:var(--blue);font-family:var(--mono);
+  letter-spacing:.3px;cursor:pointer;white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis;max-width:260px;transition:background .15s}
+.addr:hover{background:#1c2a3a}
+.copy-btn{background:var(--bg3);border:1px solid var(--border);border-radius:4px;
+  padding:4px 8px;font-size:10px;color:var(--dim);font-family:var(--mono);
+  cursor:pointer;white-space:nowrap;transition:all .15s}
+.copy-btn:hover{background:var(--bg2);color:var(--text)}
+.copy-ok{color:var(--green) !important;border-color:var(--green) !important}
+.network-badge{font-size:9px;padding:1px 6px;border-radius:3px;
+  background:#1a1f3a;color:#58a6ff;border:1px solid #58a6ff44;white-space:nowrap}
+
 @media(max-width:600px){
   .topbar,.summary{flex-direction:column;align-items:flex-start}
   .chart-wrap{width:100%}
+  .addr{max-width:180px}
 }
 </style>
 </head>
@@ -140,7 +175,7 @@ body{background:var(--bg);color:var(--text);font-family:var(--mono);font-size:13
 
 <div class="topbar">
   <div class="logo">
-    <span>🧹</span><h1>macclean</h1><span class="badge">v2</span>
+    <img src="/logo.svg" alt="MAccleaN"><h1>MAccleaN</h1><span class="badge">v2</span>
   </div>
   <span id="disk-info" class="disk-info">scanning…</span>
   <button class="btn btn-ghost" onclick="rescan()">↻ Rescan</button>
@@ -181,7 +216,7 @@ function hsize(kb) {
 }
 
 function updateSummary() {
-  const del = items.filter(x => x.deletable);
+  const del = items.filter(x => x.deletable && !x.warning);
   const total = del.reduce((s,x) => s+x.size_kb, 0);
   $('total-val').textContent = total > 0 ? hsize(total) : '0 KB';
 
@@ -246,13 +281,26 @@ function cardHTML(x, i, maxKb) {
   const c = COLORS[i % COLORS.length];
   const pct = maxKb > 0 ? Math.max((x.size_kb/maxKb)*100, 2) : 2;
   const sel = selected.has(x.id);
+
+  const warnBadge = x.warning === 'irreversible'
+    ? `<span class="cbadge cb-irrev">⚠ IRREVERSIBLE</span>`
+    : x.warning === 'aggressive'
+    ? `<span class="cbadge cb-aggr">⚠ AGGRESSIVE</span>`
+    : '';
+
   const badge = sel
     ? `<span class="cbadge cb-sel">✓</span>`
     : x.biggest
     ? `<span class="cbadge cb-big">▲ BIGGEST</span>`
-    : '';
+    : warnBadge;
 
-  // File-list: show expandable file listing
+  const warnBar = x.warning === 'irreversible' ? '#da3633'
+               : x.warning === 'aggressive'    ? '#d29922'
+               : c;
+
+  const warnClass = x.warning ? ` card-warn-${x.warning}` : '';
+
+  // File-list: expandable file listing
   const fileSection = x.type === 'filelist' && x.files && x.files.length
     ? `<div id="fl-${x.id}" class="file-list" style="display:none">
         ${x.files.map(f => {
@@ -269,12 +317,12 @@ function cardHTML(x, i, maxKb) {
     : '';
 
   return `
-  <div class="card${sel?' sel':''}" onclick="toggleCard('${x.id}')">
+  <div class="card${sel?' sel':''}${warnClass}" onclick="toggleCard('${x.id}')">
     <div class="card-hdr">
       <div><div class="card-name">${x.label}</div><div class="card-size">${x.size_human}</div></div>
       ${badge}
     </div>
-    <div class="bar-wrap"><div class="bar-fill" style="width:${pct}%;background:${c}"></div></div>
+    <div class="bar-wrap"><div class="bar-fill" style="width:${pct}%;background:${warnBar}"></div></div>
     <div class="card-meta">
       ${x.biggest && !sel ? '<div class="card-flag">▲ Biggest offender</div>' : ''}
       ${x.description}
@@ -284,18 +332,28 @@ function cardHTML(x, i, maxKb) {
 }
 
 function renderCards() {
-  const del = items.filter(x => x.deletable);
-  const ro  = items.filter(x => !x.deletable);
-  const maxKb = Math.max(...del.map(x=>x.size_kb), 1);
+  const normal = items.filter(x => x.deletable && !x.warning);
+  const deep   = items.filter(x => x.deletable && x.warning);
+  const ro     = items.filter(x => !x.deletable);
+  const maxKb  = Math.max(...items.filter(x=>x.deletable).map(x=>x.size_kb), 1);
   let html = '';
 
-  if (del.length) {
+  if (normal.length) {
     html += '<div class="sec-label">Reclaimable</div><div class="grid">';
-    del.forEach((x,i) => html += cardHTML(x, i, maxKb));
+    normal.forEach((x,i) => html += cardHTML(x, i, maxKb));
     html += '</div>';
   }
+
+  if (deep.length) {
+    html += '<div class="sec-label deep-label" style="margin-top:24px">Deep Clean</div>'
+          + '<div class="deep-note">These categories require extra care — read the warning on each card before selecting.</div>'
+          + '<div class="grid">';
+    deep.forEach((x,i) => html += cardHTML(x, normal.length + i, maxKb));
+    html += '</div>';
+  }
+
   if (ro.length) {
-    html += '<div class="sec-label" style="margin-top:20px">Read-only (manage manually)</div><div class="grid">';
+    html += '<div class="sec-label" style="margin-top:24px">Read-only (manage manually)</div><div class="grid">';
     ro.forEach(x => {
       html += `
       <div class="card ro">
@@ -309,6 +367,7 @@ function renderCards() {
     });
     html += '</div>';
   }
+
   html += '<div id="log-wrap" class="log-wrap" style="display:none">'
         + '<div class="sec-label">Log Output</div>'
         + '<div class="log" id="log"></div></div>';
@@ -406,7 +465,37 @@ async function startClean() {
 }
 
 loadData();
+
+function copyAddr() {
+  const addr = '0x34aB30c0433B57Dfa7c7E687d6e276FE7C77AeD0';
+  navigator.clipboard.writeText(addr).then(() => {
+    const btn = $('copy-btn');
+    btn.textContent = '✓ Copied';
+    btn.classList.add('copy-ok');
+    setTimeout(() => { btn.textContent = 'Copy'; btn.classList.remove('copy-ok'); }, 2000);
+  });
+}
 </script>
+
+<div class="footer">
+  <div class="coffee">
+    <span style="font-size:28px">☕</span>
+    <div>
+      <div class="coffee-text">
+        <strong>Buy me a coffee</strong>
+        If MAccleaN saved you some disk space, consider sending a token.
+      </div>
+      <div class="addr-row">
+        <span class="network-badge">ERC-20</span>
+        <span class="addr" title="0x34aB30c0433B57Dfa7c7E687d6e276FE7C77AeD0"
+              onclick="copyAddr()">0x34aB30c0433B57Dfa7c7E687d6e276FE7C77AeD0</span>
+        <button id="copy-btn" class="copy-btn" onclick="copyAddr()">Copy</button>
+      </div>
+    </div>
+  </div>
+  <div style="font-size:10px;color:var(--dimmer)">Any EVM-compatible token · ETH / USDC / USDT</div>
+</div>
+
 </body>
 </html>"""
 
@@ -439,6 +528,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
+
+        elif self.path == "/logo.svg":
+            svg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo.svg")
+            try:
+                with open(svg_path, "rb") as f:
+                    body = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/svg+xml")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "public, max-age=3600")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+            except FileNotFoundError:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
 
         elif self.path == "/scan":
             try:
@@ -550,13 +657,13 @@ def main():
         sys.exit(1)
 
     url = f"http://localhost:{PORT}"
-    print(f"macclean  →  {url}")
+    print(f"MAccleaN  →  {url}")
     print("Press Ctrl+C to stop.")
 
     def notify(msg):
         subprocess.run(
             ["osascript", "-e",
-             f'display notification "{msg}" with title "macclean"'],
+             f'display notification "{msg}" with title "MAccleaN"'],
             capture_output=True
         )
 
