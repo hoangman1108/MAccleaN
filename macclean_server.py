@@ -113,6 +113,20 @@ body{background:var(--bg);color:var(--text);font-family:var(--mono);font-size:13
 .err{background:#2a0a0a;border:1px solid #da363344;border-radius:6px;
   padding:12px 16px;color:var(--red);font-size:12px}
 
+/* file list */
+.file-list{margin-top:8px;border-top:1px solid var(--border);padding-top:8px;
+  max-height:160px;overflow-y:auto}
+.file-item{display:flex;align-items:baseline;gap:6px;padding:2px 0;font-size:10px}
+.file-name{color:var(--text);font-weight:bold;flex-shrink:0;max-width:160px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.file-dir{color:var(--dimmer);flex:1;overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap;font-size:9px}
+.file-sz{color:var(--dim);flex-shrink:0;text-align:right}
+.btn-expand{margin-top:6px;background:transparent;border:1px solid var(--border);
+  color:var(--dim);font-family:var(--mono);font-size:10px;padding:2px 8px;
+  border-radius:3px;cursor:pointer;width:100%}
+.btn-expand:hover{background:var(--bg3);color:var(--text)}
+
 /* cleaning state */
 .cleaning .card{pointer-events:none;opacity:.5}
 
@@ -192,6 +206,9 @@ function updateActions() {
   const kb = items.filter(x=>selected.has(x.id)).reduce((s,x)=>s+x.size_kb,0);
   $('sel-info').textContent = n === 0 ? '0 selected' : `${n} selected · ${hsize(kb)}`;
   $('btn-clean').disabled = n === 0 || cleaning;
+  const hasFilelist = [...selected].some(id => items.find(x=>x.id===id)?.type==='filelist');
+  const allCache = [...selected].every(id => items.find(x=>x.id===id)?.type !== 'filelist');
+  $('btn-clean').textContent = hasFilelist && allCache ? 'Clean + Trash' : hasFilelist ? '→ Trash' : 'Clean Selected';
   const del = items.filter(x=>x.deletable);
   $('btn-all').textContent = del.length && del.every(x=>selected.has(x.id)) ? 'Deselect All' : 'Select All';
 }
@@ -211,6 +228,20 @@ function toggleAll() {
   renderCards(); updateActions();
 }
 
+function escHtml(s) {
+  return String(s)
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    .replace(/"/g,'&quot;').replace(/'/g,'&#x27;');
+}
+
+function toggleFiles(id, btn) {
+  const fl = document.getElementById('fl-' + id);
+  if (!fl) return;
+  const open = fl.style.display !== 'none';
+  fl.style.display = open ? 'none' : 'block';
+  if (btn) btn.textContent = open ? '▾ View files' : '▴ Hide files';
+}
+
 function cardHTML(x, i, maxKb) {
   const c = COLORS[i % COLORS.length];
   const pct = maxKb > 0 ? Math.max((x.size_kb/maxKb)*100, 2) : 2;
@@ -220,6 +251,23 @@ function cardHTML(x, i, maxKb) {
     : x.biggest
     ? `<span class="cbadge cb-big">▲ BIGGEST</span>`
     : '';
+
+  // File-list: show expandable file listing
+  const fileSection = x.type === 'filelist' && x.files && x.files.length
+    ? `<div id="fl-${x.id}" class="file-list" style="display:none">
+        ${x.files.map(f => {
+          const name = f.path.replace(/.*\//, '');
+          const dir = f.path.replace(/\/[^/]*$/, '').replace(/^\/Users\/[^/]+/, '~');
+          return `<div class="file-item">
+            <span class="file-name" title="${escHtml(f.path)}">${escHtml(name)}</span>
+            <span class="file-dir">${escHtml(dir)}</span>
+            <span class="file-sz">${escHtml(f.size_human)}</span>
+          </div>`;
+        }).join('')}
+      </div>
+      <button class="btn-expand" onclick="event.stopPropagation();toggleFiles('${x.id}',this)">▾ View files</button>`
+    : '';
+
   return `
   <div class="card${sel?' sel':''}" onclick="toggleCard('${x.id}')">
     <div class="card-hdr">
@@ -231,6 +279,7 @@ function cardHTML(x, i, maxKb) {
       ${x.biggest && !sel ? '<div class="card-flag">▲ Biggest offender</div>' : ''}
       ${x.description}
     </div>
+    ${fileSection}
   </div>`;
 }
 

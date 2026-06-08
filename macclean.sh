@@ -45,6 +45,7 @@ fi
 ALL_CATEGORIES=(
   xcode-derived xcode-devicesupport xcode-archives simulators
   cocoapods gradle metro pnpm npm yarn brew
+  large-files old-downloads
   user-caches trash
 )
 
@@ -152,6 +153,55 @@ emit_json() {
     "$id" "$label" "$kb" "$human" "$deletable" "$desc"
 }
 
+emit_json_filelist() {
+  local id="$1" label="$2" kb="$3" human="$4" desc="$5" files_json="$6"
+  [ "$_JSON_FIRST" = "true" ] || printf ','
+  _JSON_FIRST=false
+  printf '\n  {"id":"%s","label":"%s","size_kb":%d,"size_human":"%s","deletable":true,"type":"filelist","description":"%s","files":[%s]}' \
+    "$id" "$label" "$kb" "$human" "$desc" "$files_json"
+}
+
+# ---------- file-list scan helpers (used by both scan_to_json and cat_* functions) ----------
+trash_file() {
+  local src="$1"
+  [ -e "$src" ] || return 0
+  local name; name="$(basename "$src")"
+  local dst="$HOME/.Trash/$name"
+  if [ -e "$dst" ]; then
+    local ts; ts=$(date +%s)
+    local ext="${name##*.}"
+    local base="${name%.*}"
+    if [ "$ext" = "$name" ]; then
+      dst="$HOME/.Trash/${name}_${ts}"
+    else
+      dst="$HOME/.Trash/${base}_${ts}.${ext}"
+    fi
+  fi
+  mv -- "$src" "$dst"
+}
+
+_large_files_sorted() {
+  for d in "$HOME/Downloads" "$HOME/Movies" "$HOME/Desktop" "$HOME/Documents"; do
+    [ -d "$d" ] || continue
+    find "$d" -maxdepth 6 -type f -size +200M \
+      ! -path "*/.git/*" ! -path "*/node_modules/*" \
+      -print 2>/dev/null
+  done | while IFS= read -r f; do
+    local kb; kb=$(du -sk "$f" 2>/dev/null | cut -f1)
+    [ -n "$kb" ] && printf '%d\t%s\n' "$kb" "$f"
+  done | sort -k1 -rn
+}
+
+_old_downloads_sorted() {
+  [ -d "$HOME/Downloads" ] || return 0
+  find "$HOME/Downloads" -maxdepth 4 -type f \
+    -mtime +180 ! -name ".DS_Store" \
+    -print 2>/dev/null | while IFS= read -r f; do
+    local kb; kb=$(du -sk "$f" 2>/dev/null | cut -f1)
+    [ -n "$kb" ] && printf '%d\t%s\n' "$kb" "$f"
+  done | sort -k1 -rn
+}
+
 scan_to_json() {
   local t="${TMPDIR:-/tmp}"
   local kb h p
@@ -238,6 +288,42 @@ scan_to_json() {
     kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
     emit_json "yarn" "Yarn cache" "$kb" "$h" \
       "true" "Yarn package cache"
+  fi
+
+  # Large files (>200 MB)
+  local lf_json="" lf_kb=0 lf_count=0
+  while IFS=$'\t' read -r fkb fpath; do
+    lf_kb=$((lf_kb + fkb))
+    lf_count=$((lf_count + 1))
+    if [ "$lf_count" -le 50 ]; then
+      local fh; fh=$(human_from_kb "$fkb")
+      local esc; esc=$(printf '%s' "$fpath" | sed 's/\\/\\\\/g; s/"/\\"/g')
+      lf_json="${lf_json}{\"path\":\"${esc}\",\"size_kb\":${fkb},\"size_human\":\"${fh}\"},"
+    fi
+  done < <(_large_files_sorted)
+  if [ "$lf_count" -gt 0 ]; then
+    h=$(human_from_kb "$lf_kb")
+    emit_json_filelist "large-files" "Large Files (>200 MB)" "$lf_kb" "$h" \
+      "Files over 200 MB — Downloads, Movies, Desktop, Documents (${lf_count} files)" \
+      "${lf_json%,}"
+  fi
+
+  # Old downloads (>6 months)
+  local od_json="" od_kb=0 od_count=0
+  while IFS=$'\t' read -r fkb fpath; do
+    od_kb=$((od_kb + fkb))
+    od_count=$((od_count + 1))
+    if [ "$od_count" -le 50 ]; then
+      local fh; fh=$(human_from_kb "$fkb")
+      local esc; esc=$(printf '%s' "$fpath" | sed 's/\\/\\\\/g; s/"/\\"/g')
+      od_json="${od_json}{\"path\":\"${esc}\",\"size_kb\":${fkb},\"size_human\":\"${fh}\"},"
+    fi
+  done < <(_old_downloads_sorted)
+  if [ "$od_count" -gt 0 ]; then
+    h=$(human_from_kb "$od_kb")
+    emit_json_filelist "old-downloads" "Old Downloads (>6 months)" "$od_kb" "$h" \
+      "Files in ~/Downloads not modified in 6+ months (${od_count} files)" \
+      "${od_json%,}"
   fi
 
   printf '\n]\n'
@@ -371,6 +457,42 @@ cat_brew() {
     if confirm; then brew cleanup --prune=all >/dev/null 2>&1 && ok "ran brew cleanup"; fi
   else
     note "Homebrew not installed — skipping"
+  fi
+}
+
+cat_large-files() {
+  header "Large Files (>200 MB) — Downloads, Movies, Desktop, Documents"
+  local count=0 total_kb=0
+  while IFS=$'\t' read -r kb path; do
+    TOTAL_KB=$((TOTAL_KB + kb))
+    total_kb=$((total_kb + kb))
+    printf "  %-50s  ${BOLD}%8s${RST}\n" "$(basename "$path")" "$(human_from_kb "$kb")"
+    count=$((count + 1))
+  done < <(_large_files_sorted)
+  if [ "$count" -eq 0 ]; then note "no files >200 MB found"; return; fi
+  note "$count file(s) — total $(human_from_kb "$total_kb")"
+  if confirm; then
+    while IFS=$'\t' read -r kb path; do
+      trash_file "$path" && ok "→ Trash: $(basename "$path")"
+    done < <(_large_files_sorted)
+  fi
+}
+
+cat_old-downloads() {
+  header "Old Downloads (not modified in 6+ months)"
+  local count=0 total_kb=0
+  while IFS=$'\t' read -r kb path; do
+    TOTAL_KB=$((TOTAL_KB + kb))
+    total_kb=$((total_kb + kb))
+    printf "  %-50s  ${BOLD}%8s${RST}\n" "$(basename "$path")" "$(human_from_kb "$kb")"
+    count=$((count + 1))
+  done < <(_old_downloads_sorted)
+  if [ "$count" -eq 0 ]; then note "no old files in ~/Downloads"; return; fi
+  note "$count file(s) — total $(human_from_kb "$total_kb")"
+  if confirm; then
+    while IFS=$'\t' read -r kb path; do
+      trash_file "$path" && ok "→ Trash: $(basename "$path")"
+    done < <(_old_downloads_sorted)
   fi
 }
 
