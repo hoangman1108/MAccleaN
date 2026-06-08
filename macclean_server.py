@@ -553,9 +553,17 @@ def main():
     print(f"macclean  →  {url}")
     print("Press Ctrl+C to stop.")
 
+    def notify(msg):
+        subprocess.run(
+            ["osascript", "-e",
+             f'display notification "{msg}" with title "macclean"'],
+            capture_output=True
+        )
+
     def open_browser():
         import time; time.sleep(0.4)
-        webbrowser.open(url)
+        notify(f"Dashboard open at {url}")
+        subprocess.run(["open", url], capture_output=True)
 
     threading.Thread(target=open_browser, daemon=True).start()
 

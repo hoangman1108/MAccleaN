@@ -3,3 +3,6 @@
 
 # Claude Code session data
 .claude/
+
+# Built app bundle (rebuild with ./build_app.sh)
+macclean.app/
