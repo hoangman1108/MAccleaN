@@ -1,0 +1,525 @@
+#!/usr/bin/env python3
+"""
+macclean web server — serves the macclean dashboard UI.
+Usage: python3 macclean_server.py [path/to/macclean.sh] [--port PORT]
+       ./macclean.sh --serve
+"""
+import http.server
+import socketserver
+import json
+import subprocess
+import sys
+import os
+import threading
+import webbrowser
+
+PORT = 7420
+SCRIPT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "macclean.sh")
+
+# ---------------------------------------------------------------------------
+# HTML dashboard (dark terminal card design)
+# ---------------------------------------------------------------------------
+HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>macclean</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#0d1117;--bg2:#161b22;--bg3:#21262d;--border:#30363d;
+  --text:#c9d1d9;--dim:#8b949e;--dimmer:#6e7681;
+  --green:#3fb950;--green-dk:#238636;--blue:#58a6ff;
+  --red:#f85149;--orange:#f0883e;
+  --mono:'SF Mono','Fira Code','Cascadia Code',monospace;
+}
+body{background:var(--bg);color:var(--text);font-family:var(--mono);font-size:13px;min-height:100vh}
+
+/* topbar */
+.topbar{background:var(--bg2);border-bottom:1px solid var(--border);
+  padding:12px 24px;display:flex;align-items:center;justify-content:space-between;
+  position:sticky;top:0;z-index:100;gap:12px;flex-wrap:wrap}
+.logo{display:flex;align-items:center;gap:10px}
+.logo h1{font-size:15px;font-weight:bold;color:#fff}
+.badge{background:var(--green-dk);color:#fff;font-size:10px;padding:2px 8px;border-radius:10px}
+.disk-info{color:var(--dim);font-size:11px}
+
+/* summary */
+.summary{background:#0a0f16;border-bottom:1px solid #1c2a35;
+  padding:14px 24px;display:flex;align-items:center;gap:24px;flex-wrap:wrap}
+.total-label{color:var(--blue);font-size:10px;text-transform:uppercase;letter-spacing:1px}
+.total-value{color:var(--green);font-size:24px;font-weight:bold;font-family:var(--mono)}
+.chart-wrap{flex:1;min-width:180px}
+.stacked{display:flex;height:8px;border-radius:4px;overflow:hidden;gap:1px}
+.legend{display:flex;gap:10px;margin-top:6px;flex-wrap:wrap}
+.leg{font-size:10px;color:var(--dim);display:flex;align-items:center;gap:4px}
+.leg-dot{width:8px;height:8px;border-radius:2px;flex-shrink:0}
+.actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.sel-info{color:var(--dim);font-size:11px;white-space:nowrap}
+
+/* buttons */
+.btn{padding:6px 16px;border-radius:6px;font-family:var(--mono);font-size:12px;
+  cursor:pointer;border:none;transition:all .15s}
+.btn-primary{background:var(--green-dk);color:#fff;font-weight:bold}
+.btn-primary:hover:not(:disabled){background:#2ea043}
+.btn-primary:disabled{opacity:.4;cursor:not-allowed}
+.btn-ghost{background:var(--bg2);color:var(--text);border:1px solid var(--border)}
+.btn-ghost:hover{background:var(--bg3)}
+
+/* main */
+.main{padding:20px 24px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:12px;margin-bottom:16px}
+
+/* card */
+.card{background:var(--bg2);border:1px solid var(--border);border-radius:8px;
+  padding:14px;cursor:pointer;transition:all .15s;user-select:none}
+.card:hover:not(.ro){border-color:#58a6ff33;background:#161b22ee}
+.card.sel{border:2px solid var(--green-dk);background:#0d1f0d}
+.card.ro{opacity:.55;cursor:default;border-style:dashed}
+.card-hdr{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:10px}
+.card-name{color:var(--dim);font-size:9px;text-transform:uppercase;letter-spacing:1px;margin-bottom:4px}
+.card-size{color:#fff;font-size:22px;font-weight:bold}
+.cbadge{font-size:9px;padding:2px 7px;border-radius:3px;font-weight:bold;white-space:nowrap}
+.cb-sel{background:var(--green-dk);color:#fff}
+.cb-ro{background:var(--bg3);color:var(--dim)}
+.cb-big{background:#da363322;color:var(--red);border:1px solid #da363344}
+.bar-wrap{height:4px;background:var(--bg3);border-radius:2px;margin-bottom:8px;overflow:hidden}
+.bar-fill{height:100%;border-radius:2px;transition:width .4s}
+.card-meta{font-size:10px;color:var(--dim)}
+.card-flag{font-size:10px;font-weight:bold;margin-bottom:2px;color:var(--red)}
+
+/* section label */
+.sec-label{color:var(--dimmer);font-size:10px;text-transform:uppercase;letter-spacing:1.5px;
+  margin-bottom:10px;display:flex;align-items:center;gap:8px}
+.sec-label::after{content:'';flex:1;height:1px;background:var(--border)}
+
+/* loading */
+.loading{display:flex;align-items:center;justify-content:center;
+  min-height:200px;color:var(--dim);flex-direction:column;gap:12px}
+.spin{width:24px;height:24px;border:2px solid var(--border);
+  border-top-color:var(--blue);border-radius:50%;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+/* log */
+.log-wrap{margin-top:16px}
+.log{background:#0a0e14;border:1px solid var(--border);border-radius:8px;
+  padding:12px 16px;font-size:11px;color:var(--dim);
+  max-height:200px;overflow-y:auto;line-height:1.7}
+.lo{color:var(--dim)}.lok{color:var(--green)}.lerr{color:var(--red)}
+.lhdr{color:var(--blue);font-weight:bold}.ldone{color:var(--green);font-weight:bold}
+
+/* error */
+.err{background:#2a0a0a;border:1px solid #da363344;border-radius:6px;
+  padding:12px 16px;color:var(--red);font-size:12px}
+
+/* cleaning state */
+.cleaning .card{pointer-events:none;opacity:.5}
+
+@media(max-width:600px){
+  .topbar,.summary{flex-direction:column;align-items:flex-start}
+  .chart-wrap{width:100%}
+}
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="logo">
+    <span>🧹</span><h1>macclean</h1><span class="badge">v2</span>
+  </div>
+  <span id="disk-info" class="disk-info">scanning…</span>
+  <button class="btn btn-ghost" onclick="rescan()">↻ Rescan</button>
+</div>
+
+<div class="summary">
+  <div>
+    <div class="total-label">Total Reclaimable</div>
+    <div class="total-value" id="total-val">—</div>
+  </div>
+  <div class="chart-wrap">
+    <div class="stacked" id="stacked"></div>
+    <div class="legend" id="legend"></div>
+  </div>
+  <div class="actions">
+    <span class="sel-info" id="sel-info">0 selected</span>
+    <button class="btn btn-ghost" id="btn-all" onclick="toggleAll()">Select All</button>
+    <button class="btn btn-primary" id="btn-clean" disabled onclick="startClean()">Clean Selected</button>
+  </div>
+</div>
+
+<div class="main" id="main">
+  <div class="loading"><div class="spin"></div><span>Scanning disk…</span></div>
+</div>
+
+<script>
+const COLORS = ['#e74c3c','#f39c12','#2ecc71','#3498db','#9b59b6',
+                '#1abc9c','#e67e22','#e91e63','#00bcd4','#8bc34a'];
+
+let items = [], selected = new Set(), cleaning = false;
+
+const $ = id => document.getElementById(id);
+
+function hsize(kb) {
+  if (kb >= 1048576) return (kb/1048576).toFixed(1)+' GB';
+  if (kb >= 1024)    return (kb/1024).toFixed(1)+' MB';
+  return kb+' KB';
+}
+
+function updateSummary() {
+  const del = items.filter(x => x.deletable);
+  const total = del.reduce((s,x) => s+x.size_kb, 0);
+  $('total-val').textContent = total > 0 ? hsize(total) : '0 KB';
+
+  const bar = $('stacked'), leg = $('legend');
+  bar.innerHTML = ''; leg.innerHTML = '';
+  del.forEach((x, i) => {
+    if (!x.size_kb) return;
+    const c = COLORS[i % COLORS.length];
+    const seg = document.createElement('div');
+    seg.style.cssText = `flex:${x.size_kb};background:${c};min-width:3px`;
+    seg.title = `${x.label}: ${hsize(x.size_kb)}`;
+    bar.appendChild(seg);
+    const li = document.createElement('span');
+    li.className = 'leg';
+    li.innerHTML = `<span class="leg-dot" style="background:${c}"></span>${x.label}`;
+    leg.appendChild(li);
+  });
+}
+
+function updateActions() {
+  const n = selected.size;
+  const kb = items.filter(x=>selected.has(x.id)).reduce((s,x)=>s+x.size_kb,0);
+  $('sel-info').textContent = n === 0 ? '0 selected' : `${n} selected · ${hsize(kb)}`;
+  $('btn-clean').disabled = n === 0 || cleaning;
+  const del = items.filter(x=>x.deletable);
+  $('btn-all').textContent = del.length && del.every(x=>selected.has(x.id)) ? 'Deselect All' : 'Select All';
+}
+
+function toggleCard(id) {
+  if (cleaning) return;
+  const item = items.find(x=>x.id===id);
+  if (!item || !item.deletable) return;
+  selected.has(id) ? selected.delete(id) : selected.add(id);
+  renderCards(); updateActions();
+}
+
+function toggleAll() {
+  const del = items.filter(x=>x.deletable);
+  const allSel = del.every(x=>selected.has(x.id));
+  del.forEach(x => allSel ? selected.delete(x.id) : selected.add(x.id));
+  renderCards(); updateActions();
+}
+
+function cardHTML(x, i, maxKb) {
+  const c = COLORS[i % COLORS.length];
+  const pct = maxKb > 0 ? Math.max((x.size_kb/maxKb)*100, 2) : 2;
+  const sel = selected.has(x.id);
+  const badge = sel
+    ? `<span class="cbadge cb-sel">✓</span>`
+    : x.biggest
+    ? `<span class="cbadge cb-big">▲ BIGGEST</span>`
+    : '';
+  return `
+  <div class="card${sel?' sel':''}" onclick="toggleCard('${x.id}')">
+    <div class="card-hdr">
+      <div><div class="card-name">${x.label}</div><div class="card-size">${x.size_human}</div></div>
+      ${badge}
+    </div>
+    <div class="bar-wrap"><div class="bar-fill" style="width:${pct}%;background:${c}"></div></div>
+    <div class="card-meta">
+      ${x.biggest && !sel ? '<div class="card-flag">▲ Biggest offender</div>' : ''}
+      ${x.description}
+    </div>
+  </div>`;
+}
+
+function renderCards() {
+  const del = items.filter(x => x.deletable);
+  const ro  = items.filter(x => !x.deletable);
+  const maxKb = Math.max(...del.map(x=>x.size_kb), 1);
+  let html = '';
+
+  if (del.length) {
+    html += '<div class="sec-label">Reclaimable</div><div class="grid">';
+    del.forEach((x,i) => html += cardHTML(x, i, maxKb));
+    html += '</div>';
+  }
+  if (ro.length) {
+    html += '<div class="sec-label" style="margin-top:20px">Read-only (manage manually)</div><div class="grid">';
+    ro.forEach(x => {
+      html += `
+      <div class="card ro">
+        <div class="card-hdr">
+          <div><div class="card-name">${x.label}</div><div class="card-size">${x.size_human}</div></div>
+          <span class="cbadge cb-ro">⚠ READ-ONLY</span>
+        </div>
+        <div class="bar-wrap"><div class="bar-fill" style="width:20%;background:#8b949e"></div></div>
+        <div class="card-meta">${x.description}</div>
+      </div>`;
+    });
+    html += '</div>';
+  }
+  html += '<div id="log-wrap" class="log-wrap" style="display:none">'
+        + '<div class="sec-label">Log Output</div>'
+        + '<div class="log" id="log"></div></div>';
+
+  $('main').innerHTML = html;
+  if (cleaning) $('main').classList.add('cleaning');
+}
+
+function appendLog(text, cls) {
+  const log = $('log');
+  if (!log) return;
+  const div = document.createElement('div');
+  div.className = cls || 'lo';
+  div.textContent = text.replace(/\x1b\[[0-9;]*m/g, '');
+  log.appendChild(div);
+  log.scrollTop = log.scrollHeight;
+}
+
+async function rescan() {
+  selected.clear(); items = []; cleaning = false;
+  $('main').innerHTML = '<div class="loading"><div class="spin"></div><span>Scanning disk…</span></div>';
+  $('total-val').textContent = '—';
+  $('stacked').innerHTML = ''; $('legend').innerHTML = '';
+  $('disk-info').textContent = 'scanning…';
+  updateActions();
+  await loadData();
+}
+
+async function loadData() {
+  try {
+    const res = await fetch('/scan');
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error || 'HTTP ' + res.status);
+    items = body;
+    $('disk-info').textContent = `${items.filter(x=>x.deletable).length} categories found`;
+    updateSummary(); renderCards(); updateActions();
+  } catch(e) {
+    $('main').innerHTML = `<div class="err">⚠ Scan error: ${e.message}<br>Check terminal for details.</div>`;
+  }
+}
+
+async function startClean() {
+  if (!selected.size || cleaning) return;
+  cleaning = true;
+  $('btn-clean').disabled = true;
+  $('btn-clean').textContent = '⏳ Cleaning…';
+  renderCards();
+  $('main').classList.add('cleaning');
+
+  const logWrap = $('log-wrap');
+  if (logWrap) logWrap.style.display = 'block';
+  appendLog('▶ Starting cleanup…', 'lhdr');
+
+  try {
+    const res = await fetch('/clean', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({categories:[...selected]})
+    });
+
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, {stream:true});
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        const raw = JSON.parse(line.slice(6));
+        if (raw === '__DONE__') {
+          appendLog('✓ Done. Rescanning…', 'ldone');
+          cleaning = false;
+          $('btn-clean').textContent = 'Clean Selected';
+          setTimeout(rescan, 1200);
+          return;
+        }
+        let cls = 'lo';
+        if (/✓|cleared|ran /.test(raw)) cls = 'lok';
+        else if (/[Ee]rror|refusing/.test(raw)) cls = 'lerr';
+        else if (/^▸/.test(raw)) cls = 'lhdr';
+        appendLog(raw, cls);
+      }
+    }
+  } catch(e) {
+    appendLog('Error: ' + e.message, 'lerr');
+    cleaning = false;
+    $('btn-clean').disabled = false;
+    $('btn-clean').textContent = 'Clean Selected';
+    $('main').classList.remove('cleaning');
+  }
+}
+
+loadData();
+</script>
+</body>
+</html>"""
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        print(f"  {self.command} {self.path}", file=sys.stderr)
+
+    def log_error(self, fmt, *args):
+        print(f"  ERROR: {fmt % args}", file=sys.stderr)
+
+    def send_cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+    def do_OPTIONS(self):
+        self.send_response(200)
+        self.send_cors()
+        self.end_headers()
+
+    def do_GET(self):
+        if self.path in ("/", "/index.html"):
+            body = HTML.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        elif self.path == "/scan":
+            try:
+                print("  scanning…", file=sys.stderr)
+                result = subprocess.run(
+                    ["bash", SCRIPT_PATH, "--json"],
+                    capture_output=True, text=True, timeout=120
+                )
+                if result.returncode != 0:
+                    raise RuntimeError(result.stderr.strip() or "scan failed")
+                data = json.loads(result.stdout)
+                deletable = sorted(
+                    [x for x in data if x["deletable"]],
+                    key=lambda x: x["size_kb"], reverse=True
+                )
+                readonly = [x for x in data if not x["deletable"]]
+                if deletable:
+                    deletable[0]["biggest"] = True
+                body = json.dumps(deletable + readonly).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.send_cors()
+                self.end_headers()
+                self.wfile.write(body)
+                print(f"  scan ok ({len(data)} items)", file=sys.stderr)
+            except Exception as e:
+                print(f"  scan error: {e}", file=sys.stderr)
+                body = json.dumps({"error": str(e)}).encode()
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+    def do_POST(self):
+        if self.path != "/clean":
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length)
+        try:
+            payload = json.loads(body)
+            categories = payload.get("categories", [])
+        except Exception:
+            self.send_response(400)
+            self.end_headers()
+            return
+
+        if not categories:
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(b"No categories specified")
+            return
+
+        only = ",".join(categories)
+        cmd = ["bash", SCRIPT_PATH, "--apply", "--yes", "--only", only]
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_cors()
+        self.end_headers()
+
+        try:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, bufsize=1
+            )
+            for line in proc.stdout:
+                data = json.dumps(line.rstrip("\n"))
+                self.wfile.write(f"data: {data}\n\n".encode())
+                self.wfile.flush()
+            proc.wait()
+            self.wfile.write(b'data: "__DONE__"\n\n')
+            self.wfile.flush()
+        except Exception as e:
+            msg = json.dumps(f"Error: {e}")
+            self.wfile.write(f"data: {msg}\n\n".encode())
+            self.wfile.flush()
+
+
+def main():
+    global PORT, SCRIPT_PATH
+
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        if args[i] == "--port" and i + 1 < len(args):
+            PORT = int(args[i + 1]); i += 2
+        elif not args[i].startswith("--"):
+            SCRIPT_PATH = os.path.abspath(args[i]); i += 1
+        else:
+            i += 1
+
+    if not os.path.isfile(SCRIPT_PATH):
+        print(f"ERROR: macclean.sh not found at {SCRIPT_PATH}", file=sys.stderr)
+        sys.exit(1)
+
+    url = f"http://localhost:{PORT}"
+    print(f"macclean  →  {url}")
+    print("Press Ctrl+C to stop.")
+
+    def open_browser():
+        import time; time.sleep(0.4)
+        webbrowser.open(url)
+
+    threading.Thread(target=open_browser, daemon=True).start()
+
+    class ThreadedServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    with ThreadedServer(("", PORT), Handler) as httpd:
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            print("\nStopped.")
+
+
+if __name__ == "__main__":
+    main()
