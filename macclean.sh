@@ -2,8 +2,9 @@
 #
 # MAccleaN — a safe, dev-focused macOS cleanup CLI
 # -------------------------------------------------
-# Reclaims space from REGENERABLE caches & build artifacts only.
-# It never touches your source code, documents, AVDs, or keychains.
+# Reclaims space from REGENERABLE caches & build artifacts.
+# Deep-clean categories (node_modules, simulator devices, Android AVDs)
+# require --aggressive or an explicit --only, and warn before deleting.
 #
 # SAFETY MODEL
 #   * Dry-run by default: with no flags it only REPORTS sizes, deletes nothing.
@@ -44,9 +45,9 @@ fi
 
 ALL_CATEGORIES=(
   xcode-derived xcode-devicesupport xcode-archives simulators
-  cocoapods gradle metro pnpm npm yarn brew
+  cocoapods gradle metro pnpm npm yarn brew expo
   large-files old-downloads
-  user-caches trash
+  user-caches trash node-modules simulator-devices android-avd
 )
 
 usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -159,11 +160,16 @@ emit_json() {
 }
 
 emit_json_filelist() {
-  local id="$1" label="$2" kb="$3" human="$4" desc="$5" files_json="$6"
+  local id="$1" label="$2" kb="$3" human="$4" desc="$5" files_json="$6" warning="${7:-}"
   [ "$_JSON_FIRST" = "true" ] || printf ','
   _JSON_FIRST=false
-  printf '\n  {"id":"%s","label":"%s","size_kb":%d,"size_human":"%s","deletable":true,"type":"filelist","description":"%s","files":[%s]}' \
-    "$id" "$label" "$kb" "$human" "$desc" "$files_json"
+  if [ -n "$warning" ]; then
+    printf '\n  {"id":"%s","label":"%s","size_kb":%d,"size_human":"%s","deletable":true,"type":"filelist","description":"%s","warning":"%s","files":[%s]}' \
+      "$id" "$label" "$kb" "$human" "$desc" "$warning" "$files_json"
+  else
+    printf '\n  {"id":"%s","label":"%s","size_kb":%d,"size_human":"%s","deletable":true,"type":"filelist","description":"%s","files":[%s]}' \
+      "$id" "$label" "$kb" "$human" "$desc" "$files_json"
+  fi
 }
 
 # ---------- file-list scan helpers (used by both scan_to_json and cat_* functions) ----------
@@ -194,6 +200,26 @@ _large_files_sorted() {
   done | while IFS= read -r f; do
     local kb; kb=$(du -sk "$f" 2>/dev/null | cut -f1)
     [ -n "$kb" ] && printf '%d\t%s\n' "$kb" "$f"
+  done | sort -k1 -rn
+}
+
+_avd_sorted() {
+  [ -d "$HOME/.android/avd" ] || return 0
+  for d in "$HOME/.android/avd"/*.avd; do
+    [ -d "$d" ] || continue
+    local kb; kb=$(du -sk "$d" 2>/dev/null | cut -f1)
+    [ -n "$kb" ] && printf '%d\t%s\n' "$kb" "$d"
+  done | sort -k1 -rn
+}
+
+_node_modules_sorted() {
+  for base in "$HOME/Documents" "$HOME/Projects" "$HOME/dev" "$HOME/code"; do
+    [ -d "$base" ] || continue
+    find "$base" -maxdepth 6 -type d -name node_modules -prune \
+      ! -path "*/.git/*" -print 2>/dev/null
+  done | while IFS= read -r d; do
+    local kb; kb=$(du -sk "$d" 2>/dev/null | cut -f1)
+    [ -n "$kb" ] && [ "$kb" -ge 51200 ] && printf '%d\t%s\n' "$kb" "$d"
   done | sort -k1 -rn
 }
 
@@ -288,6 +314,13 @@ scan_to_json() {
       "true" "Yarn package cache"
   fi
 
+  p="$HOME/.expo"
+  if [ -e "$p" ]; then
+    kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
+    emit_json "expo" "Expo cache" "$kb" "$h" \
+      "true" "Expo CLI cache — regenerated on next run"
+  fi
+
   # Large files (>200 MB)
   local lf_json="" lf_kb=0 lf_count=0
   while IFS=$'\t' read -r fkb fpath; do
@@ -338,6 +371,62 @@ scan_to_json() {
     kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
     emit_json "trash" "Trash" "$kb" "$h" \
       "true" "~/.Trash — permanently deletes everything in Trash" "aggressive"
+  fi
+
+  # Deep clean: node_modules (regenerable via install, but touches project dirs)
+  local nm_json="" nm_kb=0 nm_count=0
+  while IFS=$'\t' read -r fkb fpath; do
+    nm_kb=$((nm_kb + fkb))
+    nm_count=$((nm_count + 1))
+    if [ "$nm_count" -le 50 ]; then
+      local fh; fh=$(human_from_kb "$fkb")
+      local esc; esc=$(printf '%s' "$fpath" | sed 's/\\/\\\\/g; s/"/\\"/g')
+      nm_json="${nm_json}{\"path\":\"${esc}\",\"size_kb\":${fkb},\"size_human\":\"${fh}\"},"
+    fi
+  done < <(_node_modules_sorted)
+  if [ "$nm_count" -gt 0 ]; then
+    h=$(human_from_kb "$nm_kb")
+    emit_json_filelist "node-modules" "node_modules (>50 MB)" "$nm_kb" "$h" \
+      "Project node_modules — regenerate with npm/yarn/pnpm install (${nm_count} dirs)" \
+      "${nm_json%,}" "aggressive"
+  fi
+
+  # Deep clean: simulator devices (erases sim content & settings)
+  p="$HOME/Library/Developer/CoreSimulator/Devices"
+  if [ -e "$p" ]; then
+    kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
+    emit_json "simulator-devices" "Simulator Devices" "$kb" "$h" \
+      "true" "Erases ALL simulator content & settings (apps, data) — sims stay installed" "aggressive"
+  fi
+
+  # Deep clean: Android AVDs (moved to Trash — emulator state is lost)
+  local avd_json="" avd_kb=0 avd_count=0
+  while IFS=$'\t' read -r fkb fpath; do
+    avd_kb=$((avd_kb + fkb))
+    avd_count=$((avd_count + 1))
+    if [ "$avd_count" -le 50 ]; then
+      local fh; fh=$(human_from_kb "$fkb")
+      local esc; esc=$(printf '%s' "$fpath" | sed 's/\\/\\\\/g; s/"/\\"/g')
+      avd_json="${avd_json}{\"path\":\"${esc}\",\"size_kb\":${fkb},\"size_human\":\"${fh}\"},"
+    fi
+  done < <(_avd_sorted)
+  if [ "$avd_count" -gt 0 ]; then
+    h=$(human_from_kb "$avd_kb")
+    emit_json_filelist "android-avd" "Android AVDs" "$avd_kb" "$h" \
+      "Emulator virtual devices — moved to Trash, recreate via Device Manager (${avd_count} AVDs)" \
+      "${avd_json%,}" "irreversible"
+  fi
+
+  # Read-only: Android SDK components (manage via SDK Manager)
+  local sdk_kb=0
+  for d in system-images ndk; do
+    local sp="$HOME/Library/Android/sdk/$d"
+    [ -e "$sp" ] && sdk_kb=$((sdk_kb + $(dir_kb "$sp")))
+  done
+  if [ "$sdk_kb" -gt 0 ]; then
+    h=$(human_from_kb "$sdk_kb")
+    emit_json "android-sdk" "Android SDK images/NDK" "$sdk_kb" "$h" \
+      "false" "system-images + NDK — remove unused via Android Studio SDK Manager"
   fi
 
   # Deep clean: xcode-archives (move to Trash for safety)
@@ -486,6 +575,72 @@ cat_brew() {
     if confirm; then brew cleanup --prune=all >/dev/null 2>&1 && ok "ran brew cleanup"; fi
   else
     note "Homebrew not installed — skipping"
+  fi
+}
+
+cat_expo() {
+  header "Expo CLI cache (~/.expo)"
+  local p="$HOME/.expo"
+  report_path "Expo cache" "$p"
+  if confirm; then safe_rm "$p" && ok "cleared Expo cache"; fi
+}
+
+cat_node-modules() {
+  [ -z "$ONLY" ] && { $AGGRESSIVE || return 0; }
+  header "${YEL}node_modules (>50 MB) — regenerate with npm/yarn/pnpm install${RST}"
+  local count=0 total_kb=0
+  while IFS=$'\t' read -r kb path; do
+    TOTAL_KB=$((TOTAL_KB + kb))
+    total_kb=$((total_kb + kb))
+    printf "  %-60s  ${BOLD}%8s${RST}\n" "${path/#$HOME/~}" "$(human_from_kb "$kb")"
+    count=$((count + 1))
+  done < <(_node_modules_sorted)
+  if [ "$count" -eq 0 ]; then note "no node_modules >50 MB found"; return; fi
+  note "$count dir(s) — total $(human_from_kb "$total_kb")"
+  note "You will need to reinstall dependencies before the next build."
+  if confirm; then
+    while IFS=$'\t' read -r kb path; do
+      safe_rm "$path" && ok "removed: ${path/#$HOME/~}"
+    done < <(_node_modules_sorted)
+  fi
+}
+
+cat_simulator-devices() {
+  [ -z "$ONLY" ] && { $AGGRESSIVE || return 0; }
+  header "${YEL}Simulator Devices (erases ALL simulator content & settings)${RST}"
+  local p="$HOME/Library/Developer/CoreSimulator/Devices"
+  report_path "Simulator Devices" "$p"
+  have xcrun || { note "xcrun not found — skipping"; return; }
+  note "Will run: xcrun simctl delete unavailable && xcrun simctl shutdown all && xcrun simctl erase all"
+  if confirm; then
+    xcrun simctl delete unavailable >/dev/null 2>&1 && ok "deleted unavailable simulators"
+    xcrun simctl shutdown all >/dev/null 2>&1
+    xcrun simctl erase all >/dev/null 2>&1 && ok "erased all simulator content"
+  fi
+}
+
+cat_android-avd() {
+  [ -z "$ONLY" ] && { $AGGRESSIVE || return 0; }
+  header "${RED}Android AVDs (emulator virtual devices — NOT regenerable)${RST}"
+  local count=0 total_kb=0
+  while IFS=$'\t' read -r kb path; do
+    total_kb=$((total_kb + kb))
+    printf "  %-50s  ${BOLD}%8s${RST}\n" "$(basename "$path")" "$(human_from_kb "$kb")"
+    count=$((count + 1))
+  done < <(_avd_sorted)
+  if [ "$count" -eq 0 ]; then note "no AVDs found"; return; fi
+  note "$count AVD(s) — total $(human_from_kb "$total_kb")"
+  if $APPLY; then
+    note "${RED}WARNING: AVD state is lost. Moved to Trash — recreate via Android Studio Device Manager.${RST}"
+    if confirm; then
+      while IFS=$'\t' read -r kb path; do
+        trash_file "$path" && ok "→ Trash: $(basename "$path")"
+        local ini="${path%.avd}.ini"
+        [ -f "$ini" ] && trash_file "$ini"
+      done < <(_avd_sorted)
+    fi
+  else
+    note "Delete only AVDs you no longer use — each holds its own emulator snapshot/data."
   fi
 }
 

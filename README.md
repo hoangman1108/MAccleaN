@@ -49,7 +49,7 @@ Reclaims space from **regenerable caches and build artifacts only**. It never to
 ## Quick start
 
 ```bash
-git clone https://github.com/your-username/macclean.git
+git clone https://github.com/hoangman1108/macclean.git
 cd macclean
 chmod +x macclean.sh
 
@@ -189,7 +189,7 @@ Pull requests are welcome — the goal is a tool that's genuinely useful without
 To get started:
 
 ```bash
-git clone https://github.com/your-username/macclean.git
+git clone https://github.com/hoangman1108/macclean.git
 cd macclean
 
 # Make changes to macclean.sh or macclean_server.py
