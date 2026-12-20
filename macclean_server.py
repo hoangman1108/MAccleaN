@@ -509,17 +509,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_error(self, fmt, *args):
         print(f"  ERROR: {fmt % args}", file=sys.stderr)
 
-    def send_cors(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+    def is_trusted_request(self):
+        """Accept only requests the local dashboard page itself makes.
 
-    def do_OPTIONS(self):
-        self.send_response(200)
-        self.send_cors()
+        A Host check blocks DNS-rebinding pages; an Origin check blocks other
+        sites from posting to /clean. Browsers always send Origin on POST.
+        """
+        allowed = {f"localhost:{PORT}", f"127.0.0.1:{PORT}"}
+        if self.headers.get("Host", "") not in allowed:
+            return False
+        origin = self.headers.get("Origin")
+        return origin is None or origin in {f"http://{h}" for h in allowed}
+
+    def reject(self):
+        print(f"  rejected {self.command} {self.path} from "
+              f"Host={self.headers.get('Host')} Origin={self.headers.get('Origin')}",
+              file=sys.stderr)
+        self.send_response(403)
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
         self.end_headers()
 
     def do_GET(self):
+        if not self.is_trusted_request():
+            self.reject()
+            return
         if self.path in ("/", "/index.html"):
             body = HTML.encode()
             self.send_response(200)
@@ -569,7 +583,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Connection", "close")
-                self.send_cors()
                 self.end_headers()
                 self.wfile.write(body)
                 print(f"  scan ok ({len(data)} items)", file=sys.stderr)
@@ -590,6 +603,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
+        content_type = self.headers.get("Content-Type", "")
+        if not self.is_trusted_request() or not content_type.startswith("application/json"):
+            self.reject()
+            return
         if self.path != "/clean":
             self.send_response(404)
             self.end_headers()
@@ -618,7 +635,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "close")
-        self.send_cors()
         self.end_headers()
 
         try:
@@ -678,7 +694,7 @@ def main():
         allow_reuse_address = True
         daemon_threads = True
 
-    with ThreadedServer(("", PORT), Handler) as httpd:
+    with ThreadedServer(("127.0.0.1", PORT), Handler) as httpd:
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:
