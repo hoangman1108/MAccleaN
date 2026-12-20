@@ -212,15 +212,34 @@ _avd_sorted() {
   done | sort -k1 -rn
 }
 
+# du over every node_modules tree takes minutes, so sizes are cached per dir
+# and reused while the dir's mtime is unchanged and the entry is under a week old.
+NM_CACHE="$HOME/Library/Caches/macclean/node_modules.tsv"
+NM_CACHE_TTL=604800
+
 _node_modules_sorted() {
+  local now; now=$(date +%s)
+  local new_cache; new_cache="$(mktemp "${TMPDIR:-/tmp}/macclean-nm.XXXXXX")"
   for base in "$HOME/Documents" "$HOME/Projects" "$HOME/dev" "$HOME/code"; do
     [ -d "$base" ] || continue
-    find "$base" -maxdepth 6 -type d -name node_modules -prune \
-      ! -path "*/.git/*" -print 2>/dev/null
+    find "$base" -maxdepth 6 \( -name .git -o -name node_modules \) -prune \
+      -name node_modules -type d -print 2>/dev/null
   done | while IFS= read -r d; do
-    local kb; kb=$(du -sk "$d" 2>/dev/null | cut -f1)
-    [ -n "$kb" ] && [ "$kb" -ge 51200 ] && printf '%d\t%s\n' "$kb" "$d"
+    local mtime kb="" cached
+    mtime=$(stat -f %m "$d" 2>/dev/null) || continue
+    cached=$(awk -F'\t' -v p="$d" -v m="$mtime" -v min=$((now - NM_CACHE_TTL)) \
+      '$1 == p && $2 == m && $4 >= min { print $3 "\t" $4; exit }' "$NM_CACHE" 2>/dev/null)
+    local stamp="$now"
+    if [ -n "$cached" ]; then
+      kb="${cached%%$'\t'*}"; stamp="${cached#*$'\t'}"
+    else
+      kb=$(du -sk "$d" 2>/dev/null | cut -f1)
+    fi
+    [ -n "$kb" ] || continue
+    printf '%s\t%s\t%d\t%d\n' "$d" "$mtime" "$kb" "$stamp" >> "$new_cache"
+    [ "$kb" -ge 51200 ] && printf '%d\t%s\n' "$kb" "$d"
   done | sort -k1 -rn
+  mkdir -p "$(dirname "$NM_CACHE")" && mv -f "$new_cache" "$NM_CACHE"
 }
 
 _old_downloads_sorted() {
@@ -235,209 +254,276 @@ _old_downloads_sorted() {
 
 scan_to_json() {
   local t="${TMPDIR:-/tmp}"
-  local kb h p
+  local scan_dir; scan_dir="$(mktemp -d "${t%/}/macclean-scan.XXXXXX")"
+  # Categories are independent, so size them concurrently and join in order.
+
+  (
+    local kb h p
+    p="$HOME/Library/Developer/Xcode/DerivedData"
+    if [ -e "$p" ]; then
+      kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
+      emit_json "xcode-derived" "Xcode DerivedData" "$kb" "$h" \
+        "true" "Build intermediates — safe to delete"
+    fi
+  ) > "$scan_dir/00" &
+
+  (
+    local kb h p
+    local ds_kb=0
+    for d in iOS watchOS tvOS xrOS; do
+      local dp="$HOME/Library/Developer/Xcode/$d DeviceSupport"
+      [ -e "$dp" ] && ds_kb=$((ds_kb + $(dir_kb "$dp")))
+    done
+    if [ "$ds_kb" -gt 0 ]; then
+      h=$(human_from_kb "$ds_kb")
+      emit_json "xcode-devicesupport" "Xcode DeviceSupport" "$ds_kb" "$h" \
+        "true" "OS symbols — re-downloaded on device connect"
+    fi
+  ) > "$scan_dir/01" &
+
+  (
+    local kb h p
+    p="$HOME/Library/Developer/CoreSimulator/Caches"
+    if [ -e "$p" ]; then
+      kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
+      emit_json "simulators" "iOS Simulators" "$kb" "$h" \
+        "true" "Sim caches + unavailable devices"
+    fi
+  ) > "$scan_dir/02" &
+
+  (
+    local kb h p
+    p="$HOME/Library/Caches/CocoaPods"
+    if [ -e "$p" ]; then
+      kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
+      emit_json "cocoapods" "CocoaPods" "$kb" "$h" \
+        "true" "Pod sources cache — re-fetched on pod install"
+    fi
+  ) > "$scan_dir/03" &
+
+  (
+    local kb h p
+    p="$HOME/.gradle/caches"
+    if [ -e "$p" ]; then
+      kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
+      emit_json "gradle" "Gradle" "$kb" "$h" \
+        "true" "Android dep cache — re-downloaded on next build"
+    fi
+  ) > "$scan_dir/04" &
+
+  (
+    local kb h p
+    # Metro / Watchman — use nullglob to avoid literal glob strings
+    local metro_total=0
+    shopt -s nullglob
+    for g in "$t"metro-* "$t"haste-map-* "$t"react-*; do
+      metro_total=$((metro_total + $(dir_kb "$g")))
+    done
+    shopt -u nullglob
+    [ -e "$HOME/.metro" ] && metro_total=$((metro_total + $(dir_kb "$HOME/.metro")))
+    if [ "$metro_total" -gt 0 ]; then
+      h=$(human_from_kb "$metro_total")
+      emit_json "metro" "Metro / Watchman" "$metro_total" "$h" \
+        "true" "RN bundler caches — regenerated on next bundle"
+    fi
+  ) > "$scan_dir/05" &
+
+  (
+    local kb h p
+    if have pnpm; then
+      local pnpm_path; pnpm_path="$(pnpm store path 2>/dev/null)"
+      if [ -n "$pnpm_path" ] && [ -e "$pnpm_path" ]; then
+        kb=$(dir_kb "$pnpm_path"); h=$(human_from_kb "$kb")
+        emit_json "pnpm" "pnpm store" "$kb" "$h" \
+          "true" "Content store — prune removes unreferenced packages"
+      fi
+    fi
+  ) > "$scan_dir/06" &
+
+  (
+    local kb h p
+    p="$HOME/.npm/_cacache"
+    if [ -e "$p" ]; then
+      kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
+      emit_json "npm" "npm cache" "$kb" "$h" \
+        "true" "npm package cache — safe to clear"
+    fi
+  ) > "$scan_dir/07" &
+
+  (
+    local kb h p
+    p="$HOME/Library/Caches/Yarn"
+    if [ -e "$p" ]; then
+      kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
+      emit_json "yarn" "Yarn cache" "$kb" "$h" \
+        "true" "Yarn package cache"
+    fi
+  ) > "$scan_dir/08" &
+
+  (
+    local kb h p
+    p="$HOME/.expo"
+    if [ -e "$p" ]; then
+      kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
+      emit_json "expo" "Expo cache" "$kb" "$h" \
+        "true" "Expo CLI cache — regenerated on next run"
+    fi
+  ) > "$scan_dir/09" &
+
+  (
+    local kb h p
+    # Large files (>200 MB)
+    local lf_json="" lf_kb=0 lf_count=0
+    while IFS=$'\t' read -r fkb fpath; do
+      lf_kb=$((lf_kb + fkb))
+      lf_count=$((lf_count + 1))
+      if [ "$lf_count" -le 50 ]; then
+        local fh; fh=$(human_from_kb "$fkb")
+        local esc; esc=$(printf '%s' "$fpath" | sed 's/\\/\\\\/g; s/"/\\"/g')
+        lf_json="${lf_json}{\"path\":\"${esc}\",\"size_kb\":${fkb},\"size_human\":\"${fh}\"},"
+      fi
+    done < <(_large_files_sorted)
+    if [ "$lf_count" -gt 0 ]; then
+      h=$(human_from_kb "$lf_kb")
+      emit_json_filelist "large-files" "Large Files (>200 MB)" "$lf_kb" "$h" \
+        "Files over 200 MB — Downloads, Movies, Desktop, Documents (${lf_count} files)" \
+        "${lf_json%,}"
+    fi
+  ) > "$scan_dir/10" &
+
+  (
+    local kb h p
+    # Old downloads (>6 months)
+    local od_json="" od_kb=0 od_count=0
+    while IFS=$'\t' read -r fkb fpath; do
+      od_kb=$((od_kb + fkb))
+      od_count=$((od_count + 1))
+      if [ "$od_count" -le 50 ]; then
+        local fh; fh=$(human_from_kb "$fkb")
+        local esc; esc=$(printf '%s' "$fpath" | sed 's/\\/\\\\/g; s/"/\\"/g')
+        od_json="${od_json}{\"path\":\"${esc}\",\"size_kb\":${fkb},\"size_human\":\"${fh}\"},"
+      fi
+    done < <(_old_downloads_sorted)
+    if [ "$od_count" -gt 0 ]; then
+      h=$(human_from_kb "$od_kb")
+      emit_json_filelist "old-downloads" "Old Downloads (>6 months)" "$od_kb" "$h" \
+        "Files in ~/Downloads not modified in 6+ months (${od_count} files)" \
+        "${od_json%,}"
+    fi
+  ) > "$scan_dir/11" &
+
+  (
+    local kb h p
+    # Deep clean: user-caches
+    p="$HOME/Library/Caches"
+    if [ -e "$p" ]; then
+      kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
+      emit_json "user-caches" "User Caches" "$kb" "$h" \
+        "true" "~/Library/Caches — apps regenerate on next launch" "aggressive"
+    fi
+  ) > "$scan_dir/12" &
+
+  (
+    local kb h p
+    # Deep clean: trash
+    p="$HOME/.Trash"
+    if [ -e "$p" ]; then
+      kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
+      emit_json "trash" "Trash" "$kb" "$h" \
+        "true" "~/.Trash — permanently deletes everything in Trash" "aggressive"
+    fi
+  ) > "$scan_dir/13" &
+
+  (
+    local kb h p
+    # Deep clean: node_modules (regenerable via install, but touches project dirs)
+    local nm_json="" nm_kb=0 nm_count=0
+    while IFS=$'\t' read -r fkb fpath; do
+      nm_kb=$((nm_kb + fkb))
+      nm_count=$((nm_count + 1))
+      if [ "$nm_count" -le 50 ]; then
+        local fh; fh=$(human_from_kb "$fkb")
+        local esc; esc=$(printf '%s' "$fpath" | sed 's/\\/\\\\/g; s/"/\\"/g')
+        nm_json="${nm_json}{\"path\":\"${esc}\",\"size_kb\":${fkb},\"size_human\":\"${fh}\"},"
+      fi
+    done < <(_node_modules_sorted)
+    if [ "$nm_count" -gt 0 ]; then
+      h=$(human_from_kb "$nm_kb")
+      emit_json_filelist "node-modules" "node_modules (>50 MB)" "$nm_kb" "$h" \
+        "Project node_modules — regenerate with npm/yarn/pnpm install (${nm_count} dirs)" \
+        "${nm_json%,}" "aggressive"
+    fi
+  ) > "$scan_dir/14" &
+
+  (
+    local kb h p
+    # Deep clean: simulator devices (erases sim content & settings)
+    p="$HOME/Library/Developer/CoreSimulator/Devices"
+    if [ -e "$p" ]; then
+      kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
+      emit_json "simulator-devices" "Simulator Devices" "$kb" "$h" \
+        "true" "Erases ALL simulator content & settings (apps, data) — sims stay installed" "aggressive"
+    fi
+  ) > "$scan_dir/15" &
+
+  (
+    local kb h p
+    # Deep clean: Android AVDs (moved to Trash — emulator state is lost)
+    local avd_json="" avd_kb=0 avd_count=0
+    while IFS=$'\t' read -r fkb fpath; do
+      avd_kb=$((avd_kb + fkb))
+      avd_count=$((avd_count + 1))
+      if [ "$avd_count" -le 50 ]; then
+        local fh; fh=$(human_from_kb "$fkb")
+        local esc; esc=$(printf '%s' "$fpath" | sed 's/\\/\\\\/g; s/"/\\"/g')
+        avd_json="${avd_json}{\"path\":\"${esc}\",\"size_kb\":${fkb},\"size_human\":\"${fh}\"},"
+      fi
+    done < <(_avd_sorted)
+    if [ "$avd_count" -gt 0 ]; then
+      h=$(human_from_kb "$avd_kb")
+      emit_json_filelist "android-avd" "Android AVDs" "$avd_kb" "$h" \
+        "Emulator virtual devices — moved to Trash, recreate via Device Manager (${avd_count} AVDs)" \
+        "${avd_json%,}" "irreversible"
+    fi
+  ) > "$scan_dir/16" &
+
+  (
+    local kb h p
+    # Read-only: Android SDK components (manage via SDK Manager)
+    local sdk_kb=0
+    for d in system-images ndk; do
+      local sp="$HOME/Library/Android/sdk/$d"
+      [ -e "$sp" ] && sdk_kb=$((sdk_kb + $(dir_kb "$sp")))
+    done
+    if [ "$sdk_kb" -gt 0 ]; then
+      h=$(human_from_kb "$sdk_kb")
+      emit_json "android-sdk" "Android SDK images/NDK" "$sdk_kb" "$h" \
+        "false" "system-images + NDK — remove unused via Android Studio SDK Manager"
+    fi
+  ) > "$scan_dir/17" &
+
+  (
+    local kb h p
+    # Deep clean: xcode-archives (move to Trash for safety)
+    p="$HOME/Library/Developer/Xcode/Archives"
+    if [ -e "$p" ]; then
+      kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
+      emit_json "xcode-archives" "Xcode Archives" "$kb" "$h" \
+        "true" "Release builds + dSYMs — moved to Trash (not permanent)" "irreversible"
+    fi
+  ) > "$scan_dir/18" &
+
+  wait
+  local f first=true
   printf '['
-
-  p="$HOME/Library/Developer/Xcode/DerivedData"
-  if [ -e "$p" ]; then
-    kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
-    emit_json "xcode-derived" "Xcode DerivedData" "$kb" "$h" \
-      "true" "Build intermediates — safe to delete"
-  fi
-
-  local ds_kb=0
-  for d in iOS watchOS tvOS xrOS; do
-    local dp="$HOME/Library/Developer/Xcode/$d DeviceSupport"
-    [ -e "$dp" ] && ds_kb=$((ds_kb + $(dir_kb "$dp")))
+  for f in "$scan_dir"/*; do
+    [ -s "$f" ] || continue
+    $first || printf ','
+    first=false
+    cat "$f"
   done
-  if [ "$ds_kb" -gt 0 ]; then
-    h=$(human_from_kb "$ds_kb")
-    emit_json "xcode-devicesupport" "Xcode DeviceSupport" "$ds_kb" "$h" \
-      "true" "OS symbols — re-downloaded on device connect"
-  fi
-
-  p="$HOME/Library/Developer/CoreSimulator/Caches"
-  if [ -e "$p" ]; then
-    kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
-    emit_json "simulators" "iOS Simulators" "$kb" "$h" \
-      "true" "Sim caches + unavailable devices"
-  fi
-
-  p="$HOME/Library/Caches/CocoaPods"
-  if [ -e "$p" ]; then
-    kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
-    emit_json "cocoapods" "CocoaPods" "$kb" "$h" \
-      "true" "Pod sources cache — re-fetched on pod install"
-  fi
-
-  p="$HOME/.gradle/caches"
-  if [ -e "$p" ]; then
-    kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
-    emit_json "gradle" "Gradle" "$kb" "$h" \
-      "true" "Android dep cache — re-downloaded on next build"
-  fi
-
-  # Metro / Watchman — use nullglob to avoid literal glob strings
-  local metro_total=0
-  shopt -s nullglob
-  for g in "$t"metro-* "$t"haste-map-* "$t"react-*; do
-    metro_total=$((metro_total + $(dir_kb "$g")))
-  done
-  shopt -u nullglob
-  [ -e "$HOME/.metro" ] && metro_total=$((metro_total + $(dir_kb "$HOME/.metro")))
-  if [ "$metro_total" -gt 0 ]; then
-    h=$(human_from_kb "$metro_total")
-    emit_json "metro" "Metro / Watchman" "$metro_total" "$h" \
-      "true" "RN bundler caches — regenerated on next bundle"
-  fi
-
-  if have pnpm; then
-    local pnpm_path; pnpm_path="$(pnpm store path 2>/dev/null)"
-    if [ -n "$pnpm_path" ] && [ -e "$pnpm_path" ]; then
-      kb=$(dir_kb "$pnpm_path"); h=$(human_from_kb "$kb")
-      emit_json "pnpm" "pnpm store" "$kb" "$h" \
-        "true" "Content store — prune removes unreferenced packages"
-    fi
-  fi
-
-  p="$HOME/.npm/_cacache"
-  if [ -e "$p" ]; then
-    kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
-    emit_json "npm" "npm cache" "$kb" "$h" \
-      "true" "npm package cache — safe to clear"
-  fi
-
-  p="$HOME/Library/Caches/Yarn"
-  if [ -e "$p" ]; then
-    kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
-    emit_json "yarn" "Yarn cache" "$kb" "$h" \
-      "true" "Yarn package cache"
-  fi
-
-  p="$HOME/.expo"
-  if [ -e "$p" ]; then
-    kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
-    emit_json "expo" "Expo cache" "$kb" "$h" \
-      "true" "Expo CLI cache — regenerated on next run"
-  fi
-
-  # Large files (>200 MB)
-  local lf_json="" lf_kb=0 lf_count=0
-  while IFS=$'\t' read -r fkb fpath; do
-    lf_kb=$((lf_kb + fkb))
-    lf_count=$((lf_count + 1))
-    if [ "$lf_count" -le 50 ]; then
-      local fh; fh=$(human_from_kb "$fkb")
-      local esc; esc=$(printf '%s' "$fpath" | sed 's/\\/\\\\/g; s/"/\\"/g')
-      lf_json="${lf_json}{\"path\":\"${esc}\",\"size_kb\":${fkb},\"size_human\":\"${fh}\"},"
-    fi
-  done < <(_large_files_sorted)
-  if [ "$lf_count" -gt 0 ]; then
-    h=$(human_from_kb "$lf_kb")
-    emit_json_filelist "large-files" "Large Files (>200 MB)" "$lf_kb" "$h" \
-      "Files over 200 MB — Downloads, Movies, Desktop, Documents (${lf_count} files)" \
-      "${lf_json%,}"
-  fi
-
-  # Old downloads (>6 months)
-  local od_json="" od_kb=0 od_count=0
-  while IFS=$'\t' read -r fkb fpath; do
-    od_kb=$((od_kb + fkb))
-    od_count=$((od_count + 1))
-    if [ "$od_count" -le 50 ]; then
-      local fh; fh=$(human_from_kb "$fkb")
-      local esc; esc=$(printf '%s' "$fpath" | sed 's/\\/\\\\/g; s/"/\\"/g')
-      od_json="${od_json}{\"path\":\"${esc}\",\"size_kb\":${fkb},\"size_human\":\"${fh}\"},"
-    fi
-  done < <(_old_downloads_sorted)
-  if [ "$od_count" -gt 0 ]; then
-    h=$(human_from_kb "$od_kb")
-    emit_json_filelist "old-downloads" "Old Downloads (>6 months)" "$od_kb" "$h" \
-      "Files in ~/Downloads not modified in 6+ months (${od_count} files)" \
-      "${od_json%,}"
-  fi
-
-  # Deep clean: user-caches
-  p="$HOME/Library/Caches"
-  if [ -e "$p" ]; then
-    kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
-    emit_json "user-caches" "User Caches" "$kb" "$h" \
-      "true" "~/Library/Caches — apps regenerate on next launch" "aggressive"
-  fi
-
-  # Deep clean: trash
-  p="$HOME/.Trash"
-  if [ -e "$p" ]; then
-    kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
-    emit_json "trash" "Trash" "$kb" "$h" \
-      "true" "~/.Trash — permanently deletes everything in Trash" "aggressive"
-  fi
-
-  # Deep clean: node_modules (regenerable via install, but touches project dirs)
-  local nm_json="" nm_kb=0 nm_count=0
-  while IFS=$'\t' read -r fkb fpath; do
-    nm_kb=$((nm_kb + fkb))
-    nm_count=$((nm_count + 1))
-    if [ "$nm_count" -le 50 ]; then
-      local fh; fh=$(human_from_kb "$fkb")
-      local esc; esc=$(printf '%s' "$fpath" | sed 's/\\/\\\\/g; s/"/\\"/g')
-      nm_json="${nm_json}{\"path\":\"${esc}\",\"size_kb\":${fkb},\"size_human\":\"${fh}\"},"
-    fi
-  done < <(_node_modules_sorted)
-  if [ "$nm_count" -gt 0 ]; then
-    h=$(human_from_kb "$nm_kb")
-    emit_json_filelist "node-modules" "node_modules (>50 MB)" "$nm_kb" "$h" \
-      "Project node_modules — regenerate with npm/yarn/pnpm install (${nm_count} dirs)" \
-      "${nm_json%,}" "aggressive"
-  fi
-
-  # Deep clean: simulator devices (erases sim content & settings)
-  p="$HOME/Library/Developer/CoreSimulator/Devices"
-  if [ -e "$p" ]; then
-    kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
-    emit_json "simulator-devices" "Simulator Devices" "$kb" "$h" \
-      "true" "Erases ALL simulator content & settings (apps, data) — sims stay installed" "aggressive"
-  fi
-
-  # Deep clean: Android AVDs (moved to Trash — emulator state is lost)
-  local avd_json="" avd_kb=0 avd_count=0
-  while IFS=$'\t' read -r fkb fpath; do
-    avd_kb=$((avd_kb + fkb))
-    avd_count=$((avd_count + 1))
-    if [ "$avd_count" -le 50 ]; then
-      local fh; fh=$(human_from_kb "$fkb")
-      local esc; esc=$(printf '%s' "$fpath" | sed 's/\\/\\\\/g; s/"/\\"/g')
-      avd_json="${avd_json}{\"path\":\"${esc}\",\"size_kb\":${fkb},\"size_human\":\"${fh}\"},"
-    fi
-  done < <(_avd_sorted)
-  if [ "$avd_count" -gt 0 ]; then
-    h=$(human_from_kb "$avd_kb")
-    emit_json_filelist "android-avd" "Android AVDs" "$avd_kb" "$h" \
-      "Emulator virtual devices — moved to Trash, recreate via Device Manager (${avd_count} AVDs)" \
-      "${avd_json%,}" "irreversible"
-  fi
-
-  # Read-only: Android SDK components (manage via SDK Manager)
-  local sdk_kb=0
-  for d in system-images ndk; do
-    local sp="$HOME/Library/Android/sdk/$d"
-    [ -e "$sp" ] && sdk_kb=$((sdk_kb + $(dir_kb "$sp")))
-  done
-  if [ "$sdk_kb" -gt 0 ]; then
-    h=$(human_from_kb "$sdk_kb")
-    emit_json "android-sdk" "Android SDK images/NDK" "$sdk_kb" "$h" \
-      "false" "system-images + NDK — remove unused via Android Studio SDK Manager"
-  fi
-
-  # Deep clean: xcode-archives (move to Trash for safety)
-  p="$HOME/Library/Developer/Xcode/Archives"
-  if [ -e "$p" ]; then
-    kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
-    emit_json "xcode-archives" "Xcode Archives" "$kb" "$h" \
-      "true" "Release builds + dSYMs — moved to Trash (not permanent)" "irreversible"
-  fi
-
   printf '\n]\n'
+  rm -r -- "$scan_dir"
 }
 
 # Run JSON mode and exit
