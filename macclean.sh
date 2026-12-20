@@ -3,7 +3,7 @@
 # MAccleaN — a safe, dev-focused macOS cleanup CLI
 # -------------------------------------------------
 # Reclaims space from REGENERABLE caches & build artifacts.
-# Deep-clean categories (node_modules, simulator devices, Android AVDs)
+# Deep-clean categories (node_modules, simulators, Android SDK/AVDs, Docker, Lima VMs)
 # require --aggressive or an explicit --only, and warn before deleting.
 #
 # SAFETY MODEL
@@ -48,6 +48,7 @@ ALL_CATEGORIES=(
   cocoapods gradle metro pnpm npm yarn brew expo
   large-files old-downloads
   user-caches trash node-modules simulator-devices android-avd
+  android-sdk sim-runtimes lima-vms docker
 )
 
 usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -252,6 +253,77 @@ _old_downloads_sorted() {
   done | sort -k1 -rn
 }
 
+_android_sdk_unused_sorted() {
+  local sdk="$HOME/Library/Android/sdk"
+  [ -d "$sdk" ] || return 0
+  local used; used=$(grep -h '^image.sysdir.1=' "$HOME/.android/avd"/*.avd/config.ini 2>/dev/null \
+    | sed 's/^image.sysdir.1=//; s#/*$##')
+  {
+    for d in "$sdk"/system-images/*/*/*; do
+      [ -d "$d" ] || continue
+      printf '%s\n' "$used" | grep -qxF "${d#"$sdk"/}" || printf '%s\n' "$d"
+    done
+    # Projects pin recent NDKs; keep the two newest so builds don't re-download
+    ls -d "$sdk"/ndk/*/ 2>/dev/null | sed 's#/$##' | sort -V | awk '{ v[NR] = $0 } END { for (i = 1; i <= NR - 2; i++) print v[i] }'
+  } | while IFS= read -r d; do
+    local kb; kb=$(du -sk "$d" 2>/dev/null | cut -f1)
+    [ -n "$kb" ] && printf '%d\t%s\n' "$kb" "$d"
+  done | sort -k1 -rn
+}
+
+# The UI shows a filelist path as "<dir>/<name>", so runtimes are listed as
+# "<runtime uuid>/<display name>" and cat_sim-runtimes deletes by that uuid.
+_sim_runtimes_unused_sorted() {
+  have xcrun && have python3 || return 0
+  python3 -c '
+import json, subprocess
+def simctl(*a):
+    return json.loads(subprocess.run(["xcrun", "simctl", *a, "-j"],
+                                     capture_output=True, text=True, check=True).stdout)
+used = {rt for rt, devs in simctl("list", "devices")["devices"].items() if devs}
+for uuid, r in simctl("runtime", "list").items():
+    if r.get("runtimeIdentifier") not in used and r.get("deletable") in (True, "True"):
+        name = r["runtimeIdentifier"].split(".")[-1].split("-")[0] + " " + r["version"]
+        kb, build = int(r["sizeBytes"]) // 1024, r["build"]
+        print(f"{kb}\t{uuid}/{name} ({build})")
+' 2>/dev/null | sort -k1 -rn
+}
+
+_lima_stopped_sorted() {
+  have limactl || return 0
+  limactl list --format '{{.Status}}	{{.Dir}}' 2>/dev/null | while IFS=$'\t' read -r st dir; do
+    [ "$st" = "Stopped" ] && [ -d "$dir" ] || continue
+    local kb; kb=$(du -sk "$dir" 2>/dev/null | cut -f1)
+    [ -n "$kb" ] && printf '%d\t%s\n' "$kb" "$dir"
+  done | sort -k1 -rn
+}
+
+# Reclaimable KB of build cache + unused images; volumes are excluded on purpose.
+_docker_reclaimable_kb() {
+  have docker || { echo 0; return; }
+  docker system df --format '{{.Type}}|{{.Reclaimable}}' 2>/dev/null | awk -F'|' '
+    $1 == "Images" || $1 == "Build Cache" {
+      split($2, a, " "); v = a[1]; n = v + 0; u = v; gsub(/[0-9.]/, "", u)
+      m = (u == "TB") ? 1073741824 : (u == "GB") ? 1048576 : (u == "MB") ? 1024 : (u == "kB" || u == "KB") ? 1 : 0
+      t += n * m
+    }
+    END { printf "%d\n", t }'
+}
+
+# Reads "kb<TAB>path" lines; sets _FL_KB, _FL_COUNT and _FL_JSON (first 50 entries).
+_collect_filelist() {
+  _FL_KB=0; _FL_COUNT=0; _FL_JSON=""
+  local fkb fpath
+  while IFS=$'\t' read -r fkb fpath; do
+    _FL_KB=$((_FL_KB + fkb))
+    _FL_COUNT=$((_FL_COUNT + 1))
+    [ "$_FL_COUNT" -le 50 ] || continue
+    local esc; esc=$(printf '%s' "$fpath" | sed 's/\\/\\\\/g; s/"/\\"/g')
+    _FL_JSON="${_FL_JSON}{\"path\":\"${esc}\",\"size_kb\":${fkb},\"size_human\":\"$(human_from_kb "$fkb")\"},"
+  done
+  _FL_JSON="${_FL_JSON%,}"
+}
+
 scan_to_json() {
   local t="${TMPDIR:-/tmp}"
   local scan_dir; scan_dir="$(mktemp -d "${t%/}/macclean-scan.XXXXXX")"
@@ -371,147 +443,120 @@ scan_to_json() {
   ) > "$scan_dir/09" &
 
   (
-    local kb h p
     # Large files (>200 MB)
-    local lf_json="" lf_kb=0 lf_count=0
-    while IFS=$'\t' read -r fkb fpath; do
-      lf_kb=$((lf_kb + fkb))
-      lf_count=$((lf_count + 1))
-      if [ "$lf_count" -le 50 ]; then
-        local fh; fh=$(human_from_kb "$fkb")
-        local esc; esc=$(printf '%s' "$fpath" | sed 's/\\/\\\\/g; s/"/\\"/g')
-        lf_json="${lf_json}{\"path\":\"${esc}\",\"size_kb\":${fkb},\"size_human\":\"${fh}\"},"
-      fi
-    done < <(_large_files_sorted)
-    if [ "$lf_count" -gt 0 ]; then
-      h=$(human_from_kb "$lf_kb")
-      emit_json_filelist "large-files" "Large Files (>200 MB)" "$lf_kb" "$h" \
-        "Files over 200 MB — Downloads, Movies, Desktop, Documents (${lf_count} files)" \
-        "${lf_json%,}"
+    _collect_filelist < <(_large_files_sorted)
+    if [ "$_FL_COUNT" -gt 0 ]; then
+      emit_json_filelist "large-files" "Large Files (>200 MB)" "$_FL_KB" "$(human_from_kb "$_FL_KB")" \
+        "Files over 200 MB — Downloads, Movies, Desktop, Documents (${_FL_COUNT} files)" "$_FL_JSON" ""
     fi
   ) > "$scan_dir/10" &
 
   (
-    local kb h p
     # Old downloads (>6 months)
-    local od_json="" od_kb=0 od_count=0
-    while IFS=$'\t' read -r fkb fpath; do
-      od_kb=$((od_kb + fkb))
-      od_count=$((od_count + 1))
-      if [ "$od_count" -le 50 ]; then
-        local fh; fh=$(human_from_kb "$fkb")
-        local esc; esc=$(printf '%s' "$fpath" | sed 's/\\/\\\\/g; s/"/\\"/g')
-        od_json="${od_json}{\"path\":\"${esc}\",\"size_kb\":${fkb},\"size_human\":\"${fh}\"},"
-      fi
-    done < <(_old_downloads_sorted)
-    if [ "$od_count" -gt 0 ]; then
-      h=$(human_from_kb "$od_kb")
-      emit_json_filelist "old-downloads" "Old Downloads (>6 months)" "$od_kb" "$h" \
-        "Files in ~/Downloads not modified in 6+ months (${od_count} files)" \
-        "${od_json%,}"
+    _collect_filelist < <(_old_downloads_sorted)
+    if [ "$_FL_COUNT" -gt 0 ]; then
+      emit_json_filelist "old-downloads" "Old Downloads (>6 months)" "$_FL_KB" "$(human_from_kb "$_FL_KB")" \
+        "Files in ~/Downloads not modified in 6+ months (${_FL_COUNT} files)" "$_FL_JSON" ""
     fi
   ) > "$scan_dir/11" &
 
   (
-    local kb h p
+    local kb p
     # Deep clean: user-caches
     p="$HOME/Library/Caches"
     if [ -e "$p" ]; then
-      kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
-      emit_json "user-caches" "User Caches" "$kb" "$h" \
+      kb=$(dir_kb "$p")
+      emit_json "user-caches" "User Caches" "$kb" "$(human_from_kb "$kb")" \
         "true" "~/Library/Caches — apps regenerate on next launch" "aggressive"
     fi
   ) > "$scan_dir/12" &
 
   (
-    local kb h p
+    local kb p
     # Deep clean: trash
     p="$HOME/.Trash"
     if [ -e "$p" ]; then
-      kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
-      emit_json "trash" "Trash" "$kb" "$h" \
+      kb=$(dir_kb "$p")
+      emit_json "trash" "Trash" "$kb" "$(human_from_kb "$kb")" \
         "true" "~/.Trash — permanently deletes everything in Trash" "aggressive"
     fi
   ) > "$scan_dir/13" &
 
   (
-    local kb h p
     # Deep clean: node_modules (regenerable via install, but touches project dirs)
-    local nm_json="" nm_kb=0 nm_count=0
-    while IFS=$'\t' read -r fkb fpath; do
-      nm_kb=$((nm_kb + fkb))
-      nm_count=$((nm_count + 1))
-      if [ "$nm_count" -le 50 ]; then
-        local fh; fh=$(human_from_kb "$fkb")
-        local esc; esc=$(printf '%s' "$fpath" | sed 's/\\/\\\\/g; s/"/\\"/g')
-        nm_json="${nm_json}{\"path\":\"${esc}\",\"size_kb\":${fkb},\"size_human\":\"${fh}\"},"
-      fi
-    done < <(_node_modules_sorted)
-    if [ "$nm_count" -gt 0 ]; then
-      h=$(human_from_kb "$nm_kb")
-      emit_json_filelist "node-modules" "node_modules (>50 MB)" "$nm_kb" "$h" \
-        "Project node_modules — regenerate with npm/yarn/pnpm install (${nm_count} dirs)" \
-        "${nm_json%,}" "aggressive"
+    _collect_filelist < <(_node_modules_sorted)
+    if [ "$_FL_COUNT" -gt 0 ]; then
+      emit_json_filelist "node-modules" "node_modules (>50 MB)" "$_FL_KB" "$(human_from_kb "$_FL_KB")" \
+        "Project node_modules — regenerate with npm/yarn/pnpm install (${_FL_COUNT} dirs)" "$_FL_JSON" "aggressive"
     fi
   ) > "$scan_dir/14" &
 
   (
-    local kb h p
+    local kb p
     # Deep clean: simulator devices (erases sim content & settings)
     p="$HOME/Library/Developer/CoreSimulator/Devices"
     if [ -e "$p" ]; then
-      kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
-      emit_json "simulator-devices" "Simulator Devices" "$kb" "$h" \
+      kb=$(dir_kb "$p")
+      emit_json "simulator-devices" "Simulator Devices" "$kb" "$(human_from_kb "$kb")" \
         "true" "Erases ALL simulator content & settings (apps, data) — sims stay installed" "aggressive"
     fi
   ) > "$scan_dir/15" &
 
   (
-    local kb h p
     # Deep clean: Android AVDs (moved to Trash — emulator state is lost)
-    local avd_json="" avd_kb=0 avd_count=0
-    while IFS=$'\t' read -r fkb fpath; do
-      avd_kb=$((avd_kb + fkb))
-      avd_count=$((avd_count + 1))
-      if [ "$avd_count" -le 50 ]; then
-        local fh; fh=$(human_from_kb "$fkb")
-        local esc; esc=$(printf '%s' "$fpath" | sed 's/\\/\\\\/g; s/"/\\"/g')
-        avd_json="${avd_json}{\"path\":\"${esc}\",\"size_kb\":${fkb},\"size_human\":\"${fh}\"},"
-      fi
-    done < <(_avd_sorted)
-    if [ "$avd_count" -gt 0 ]; then
-      h=$(human_from_kb "$avd_kb")
-      emit_json_filelist "android-avd" "Android AVDs" "$avd_kb" "$h" \
-        "Emulator virtual devices — moved to Trash, recreate via Device Manager (${avd_count} AVDs)" \
-        "${avd_json%,}" "irreversible"
+    _collect_filelist < <(_avd_sorted)
+    if [ "$_FL_COUNT" -gt 0 ]; then
+      emit_json_filelist "android-avd" "Android AVDs" "$_FL_KB" "$(human_from_kb "$_FL_KB")" \
+        "Emulator virtual devices — moved to Trash, recreate via Device Manager (${_FL_COUNT} AVDs)" "$_FL_JSON" "irreversible"
     fi
   ) > "$scan_dir/16" &
 
   (
-    local kb h p
-    # Read-only: Android SDK components (manage via SDK Manager)
-    local sdk_kb=0
-    for d in system-images ndk; do
-      local sp="$HOME/Library/Android/sdk/$d"
-      [ -e "$sp" ] && sdk_kb=$((sdk_kb + $(dir_kb "$sp")))
-    done
-    if [ "$sdk_kb" -gt 0 ]; then
-      h=$(human_from_kb "$sdk_kb")
-      emit_json "android-sdk" "Android SDK images/NDK" "$sdk_kb" "$h" \
-        "false" "system-images + NDK — remove unused via Android Studio SDK Manager"
+    # Deep clean: Android SDK parts no AVD or recent build uses
+    _collect_filelist < <(_android_sdk_unused_sorted)
+    if [ "$_FL_COUNT" -gt 0 ]; then
+      emit_json_filelist "android-sdk" "Android SDK images/NDK" "$_FL_KB" "$(human_from_kb "$_FL_KB")" \
+        "System images no AVD uses + all but the 2 newest NDKs - moved to Trash, SDK Manager re-downloads (${_FL_COUNT} items)" "$_FL_JSON" "aggressive"
     fi
   ) > "$scan_dir/17" &
 
   (
-    local kb h p
+    local kb p
     # Deep clean: xcode-archives (move to Trash for safety)
     p="$HOME/Library/Developer/Xcode/Archives"
     if [ -e "$p" ]; then
-      kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
-      emit_json "xcode-archives" "Xcode Archives" "$kb" "$h" \
+      kb=$(dir_kb "$p")
+      emit_json "xcode-archives" "Xcode Archives" "$kb" "$(human_from_kb "$kb")" \
         "true" "Release builds + dSYMs — moved to Trash (not permanent)" "irreversible"
     fi
   ) > "$scan_dir/18" &
+
+  (
+    # Deep clean: iOS simulator runtimes no simulator uses
+    _collect_filelist < <(_sim_runtimes_unused_sorted)
+    if [ "$_FL_COUNT" -gt 0 ]; then
+      emit_json_filelist "sim-runtimes" "Unused Simulator Runtimes" "$_FL_KB" "$(human_from_kb "$_FL_KB")" \
+        "Runtimes with no simulator - re-download via Xcode > Settings > Components (${_FL_COUNT} runtimes)" "$_FL_JSON" "aggressive"
+    fi
+  ) > "$scan_dir/19" &
+
+  (
+    # Deep clean: stopped Lima VMs (not Colima's own VM)
+    _collect_filelist < <(_lima_stopped_sorted)
+    if [ "$_FL_COUNT" -gt 0 ]; then
+      emit_json_filelist "lima-vms" "Stopped Lima VMs" "$_FL_KB" "$(human_from_kb "$_FL_KB")" \
+        "Stopped Lima virtual machines - deleting erases everything inside them (${_FL_COUNT} VMs)" "$_FL_JSON" "irreversible"
+    fi
+  ) > "$scan_dir/20" &
+
+  (
+    # Deep clean: Docker build cache + unused images (volumes are left alone: they hold data)
+    local kb; kb=$(_docker_reclaimable_kb)
+    if [ "${kb:-0}" -gt 0 ]; then
+      emit_json "docker" "Docker build cache + images" "$kb" "$(human_from_kb "$kb")" \
+        "true" "Build cache + images no container uses - then trims the Colima disk so macOS gets the space back" "aggressive"
+    fi
+  ) > "$scan_dir/21" &
 
   wait
   local f first=true
@@ -727,6 +772,81 @@ cat_android-avd() {
     fi
   else
     note "Delete only AVDs you no longer use — each holds its own emulator snapshot/data."
+  fi
+}
+
+# Prints "kb<TAB>path" rows from a lister and returns 1 when it found nothing.
+_report_rows() {
+  local lister="$1" empty_msg="$2" count=0 total_kb=0 kb path
+  while IFS=$'\t' read -r kb path; do
+    TOTAL_KB=$((TOTAL_KB + kb))
+    total_kb=$((total_kb + kb))
+    printf "  %-60s  ${BOLD}%8s${RST}\n" "${path/#$HOME/~}" "$(human_from_kb "$kb")"
+    count=$((count + 1))
+  done < <("$lister")
+  if [ "$count" -eq 0 ]; then note "$empty_msg"; return 1; fi
+  note "$count item(s) - total $(human_from_kb "$total_kb")"
+}
+
+cat_android-sdk() {
+  [ -z "$ONLY" ] && { $AGGRESSIVE || return 0; }
+  header "${YEL}Android SDK - system images no AVD uses + all but the 2 newest NDKs${RST}"
+  _report_rows _android_sdk_unused_sorted "nothing unused found" || return 0
+  note "Moved to Trash. SDK Manager or Gradle re-downloads them when needed."
+  if confirm; then
+    while IFS=$'\t' read -r kb path; do
+      trash_file "$path" && ok "-> Trash: ${path#"$HOME/Library/Android/sdk/"}"
+    done < <(_android_sdk_unused_sorted)
+  fi
+}
+
+cat_sim-runtimes() {
+  [ -z "$ONLY" ] && { $AGGRESSIVE || return 0; }
+  header "${YEL}iOS simulator runtimes with no simulator${RST}"
+  _report_rows _sim_runtimes_unused_sorted "no unused runtimes" || return 0
+  note "Re-download via Xcode > Settings > Components."
+  if confirm; then
+    while IFS=$'\t' read -r kb entry; do
+      if xcrun simctl runtime delete "${entry%%/*}" >/dev/null 2>&1; then
+        ok "deleted runtime ${entry#*/}"
+      else
+        note "${RED}failed to delete runtime ${entry#*/}${RST}"
+      fi
+    done < <(_sim_runtimes_unused_sorted)
+  fi
+}
+
+cat_lima-vms() {
+  [ -z "$ONLY" ] && { $AGGRESSIVE || return 0; }
+  header "${RED}Stopped Lima VMs (everything inside them is erased)${RST}"
+  _report_rows _lima_stopped_sorted "no stopped Lima VMs" || return 0
+  if confirm; then
+    while IFS=$'\t' read -r kb dir; do
+      local name; name=$(basename "$dir")
+      if limactl delete "$name" >/dev/null 2>&1; then
+        ok "deleted VM $name"
+      else
+        note "${RED}failed to delete VM $name${RST}"
+      fi
+    done < <(_lima_stopped_sorted)
+  fi
+}
+
+cat_docker() {
+  [ -z "$ONLY" ] && { $AGGRESSIVE || return 0; }
+  header "${YEL}Docker build cache + images no container uses${RST}"
+  have docker || { note "docker not installed - skipping"; return 0; }
+  local kb; kb=$(_docker_reclaimable_kb)
+  TOTAL_KB=$((TOTAL_KB + kb))
+  printf "  %-24s ${BOLD}%8s${RST}\n" "Reclaimable" "$(human_from_kb "$kb")"
+  note "Will run: docker builder prune -af && docker image prune -af (volumes are kept)"
+  have colima && note "Then: colima ssh -- sudo fstrim -a (returns freed space to macOS)"
+  if confirm; then
+    docker builder prune -af >/dev/null 2>&1 && ok "pruned build cache"
+    docker image prune -af >/dev/null 2>&1 && ok "pruned unused images"
+    if have colima && colima status >/dev/null 2>&1; then
+      colima ssh -- sudo fstrim -a >/dev/null 2>&1 && ok "trimmed Colima disk"
+    fi
   fi
 }
 
