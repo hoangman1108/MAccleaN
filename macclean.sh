@@ -45,7 +45,7 @@ fi
 
 ALL_CATEGORIES=(
   xcode-derived xcode-devicesupport xcode-archives simulators
-  cocoapods gradle metro pnpm npm yarn brew expo
+  cocoapods gradle metro pnpm npm yarn brew
   large-files old-downloads
   user-caches trash node-modules simulator-devices android-avd
   android-sdk sim-runtimes lima-vms docker
@@ -433,16 +433,6 @@ scan_to_json() {
   ) > "$scan_dir/08" &
 
   (
-    local kb h p
-    p="$HOME/.expo"
-    if [ -e "$p" ]; then
-      kb=$(dir_kb "$p"); h=$(human_from_kb "$kb")
-      emit_json "expo" "Expo cache" "$kb" "$h" \
-        "true" "Expo CLI cache — regenerated on next run"
-    fi
-  ) > "$scan_dir/09" &
-
-  (
     # Large files (>200 MB)
     _collect_filelist < <(_large_files_sorted)
     if [ "$_FL_COUNT" -gt 0 ]; then
@@ -707,13 +697,6 @@ cat_brew() {
   else
     note "Homebrew not installed — skipping"
   fi
-}
-
-cat_expo() {
-  header "Expo CLI cache (~/.expo)"
-  local p="$HOME/.expo"
-  report_path "Expo cache" "$p"
-  if confirm; then safe_rm "$p" && ok "cleared Expo cache"; fi
 }
 
 cat_node-modules() {

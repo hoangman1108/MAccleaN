@@ -43,7 +43,6 @@ Reclaims space from **regenerable caches and build artifacts only**. It never to
 | `old-downloads` | `~/Downloads` files not modified in 6+ months | 🗑️ Moved to Trash |
 | `user-caches` | `~/Library/Caches` (aggressive mode only) | ⚠️ Aggressive |
 | `trash` | `~/.Trash` (aggressive mode only) | ⚠️ Aggressive |
-| `expo` | Expo CLI cache (`~/.expo`) | ✅ Regenerated on next run |
 | `node-modules` | Project `node_modules` >50 MB (aggressive mode only) | ⚠️ Reinstall before next build |
 | `simulator-devices` | Erases all simulator content (aggressive mode only) | ⚠️ Sims stay installed |
 | `android-avd` | Android emulator devices (aggressive mode only) | 🗑️ Moved to Trash |
