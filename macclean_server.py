@@ -552,7 +552,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 print("  scanning…", file=sys.stderr)
                 result = subprocess.run(
                     ["bash", SCRIPT_PATH, "--json"],
-                    capture_output=True, text=True, timeout=300
+                    capture_output=True, text=True, timeout=900
                 )
                 if result.returncode != 0:
                     raise RuntimeError(result.stderr.strip() or "scan failed")

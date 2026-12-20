@@ -43,6 +43,14 @@ Reclaims space from **regenerable caches and build artifacts only**. It never to
 | `old-downloads` | `~/Downloads` files not modified in 6+ months | 🗑️ Moved to Trash |
 | `user-caches` | `~/Library/Caches` (aggressive mode only) | ⚠️ Aggressive |
 | `trash` | `~/.Trash` (aggressive mode only) | ⚠️ Aggressive |
+| `expo` | Expo CLI cache (`~/.expo`) | ✅ Regenerated on next run |
+| `node-modules` | Project `node_modules` >50 MB (aggressive mode only) | ⚠️ Reinstall before next build |
+| `simulator-devices` | Erases all simulator content (aggressive mode only) | ⚠️ Sims stay installed |
+| `android-avd` | Android emulator devices (aggressive mode only) | 🗑️ Moved to Trash |
+| `android-sdk` | System images no AVD uses + all but the 2 newest NDKs (aggressive mode only) | 🗑️ Moved to Trash |
+| `sim-runtimes` | iOS simulator runtimes no simulator uses (aggressive mode only) | ⚠️ Re-download in Xcode |
+| `lima-vms` | Stopped Lima VMs (aggressive mode only) | ⚠️ VM data is lost |
+| `docker` | Docker build cache + unused images, then Colima disk trim; volumes kept (aggressive mode only) | ⚠️ Aggressive |
 
 ---
 
